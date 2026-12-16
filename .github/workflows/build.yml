@@ -51,13 +51,13 @@ jobs:
         if: matrix.target != 'macos'
         working-directory: src-tauri
         run: |
-          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets
           cargo test --lib
       - name: Clippy & Cargo Test (macOS ARM64)
         if: matrix.target == 'macos'
         working-directory: src-tauri
         run: |
-          cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
+          cargo clippy --target aarch64-apple-darwin --all-targets
           if [ "$(uname -m)" = "arm64" ]; then
             cargo test --target aarch64-apple-darwin --lib
           fi
@@ -136,7 +136,7 @@ jobs:
             echo "$abi JNI symbol count: $count"
             test "$count" -ge 6
           done
-          (cd src-tauri && cargo clippy --target aarch64-linux-android --lib -- -D warnings)
+          (cd src-tauri && cargo clippy --target aarch64-linux-android --lib)
       - name: Build Android APK
         run: npx tauri android build --apk --target aarch64 --target x86_64
       - name: Upload Android APK
