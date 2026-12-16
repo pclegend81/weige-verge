@@ -1,0 +1,146 @@
+name: Cross-Platform Build & Verify
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows
+          - os: ubuntu-22.04
+            target: linux
+          - os: macos-latest
+            target: macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target == 'macos' && 'aarch64-apple-darwin' || '' }}
+          components: clippy
+      - name: Install Linux deps
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - name: Build Go core (Windows)
+        if: matrix.target == 'windows'
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-core.ps1 -Target windows
+      - name: Build Go core (Linux)
+        if: matrix.target == 'linux'
+        run: bash scripts/build-core.sh desktop
+      - name: Build Go core (macOS ARM64)
+        if: matrix.target == 'macos'
+        run: bash scripts/build-core.sh macos-arm64
+      - run: npm run build
+      - name: Clippy & Cargo Test (Windows / Linux)
+        if: matrix.target != 'macos'
+        working-directory: src-tauri
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --lib
+      - name: Clippy & Cargo Test (macOS ARM64)
+        if: matrix.target == 'macos'
+        working-directory: src-tauri
+        run: |
+          cargo clippy --target aarch64-apple-darwin --all-targets -- -D warnings
+          if [ "$(uname -m)" = "arm64" ]; then
+            cargo test --target aarch64-apple-darwin --lib
+          fi
+      - name: Build Desktop Binary (Windows / Linux)
+        if: matrix.target != 'macos'
+        run: npx tauri build --no-bundle
+      - name: Build macOS ARM64 DMG & App Bundle
+        if: matrix.target == 'macos'
+        run: |
+          npx tauri build --ci --target aarch64-apple-darwin --bundles app
+          APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Weige Verge.app"
+          test -f "$APP_PATH/Contents/MacOS/weige-core"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+          DMG_STAGE="$(mktemp -d)"
+          mkdir -p "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
+          ditto "$APP_PATH" "$DMG_STAGE/Weige Verge.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "Weige Verge" -srcfolder "$DMG_STAGE" -ov -format UDZO \
+            "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/Weige-Verge-1.0.0-macos-arm64.dmg"
+          rm -rf "$DMG_STAGE"
+          ditto -c -k --keepParent "$APP_PATH" \
+            "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Weige-Verge-macOS-arm64-app.zip"
+      - name: Upload Desktop Artifact (Windows / Linux)
+        if: matrix.target != 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weige-verge-${{ matrix.target }}
+          path: |
+            src-tauri/target/release/weige-verge*
+            src-tauri/sidecar/checksums.sha256
+      - name: Upload macOS ARM64 DMG & App
+        if: matrix.target == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: weige-verge-macos-arm64
+          path: |
+            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Weige-Verge-macOS-arm64-app.zip
+            src-tauri/sidecar/checksums.sha256
+
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK r28
+        run: |
+          sdkmanager "ndk;28.2.13676358" "build-tools;36.0.0" "platforms;android-36"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> $GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+          components: clippy
+      - run: npm ci
+      - run: npm run build
+      - name: Init Tauri Android Project
+        run: npx tauri android init
+      - name: Build Android Go/JNI libs
+        run: bash scripts/build-core.sh android
+      - name: Verify 6 JNI Symbols & Android Clippy
+        run: |
+          LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for abi in arm64-v8a x86_64; do
+            count=$("$LLVM_NM" -D "src-tauri/gen/android/app/src/main/jniLibs/$abi/libweige_core.so" | grep -c "Java_io_github_weige_verge_WeigeCoreNative_" || true)
+            echo "$abi JNI symbol count: $count"
+            test "$count" -ge 6
+          done
+          (cd src-tauri && cargo clippy --target aarch64-linux-android --lib -- -D warnings)
+      - name: Build Android APK
+        run: npx tauri android build --apk --target aarch64 --target x86_64
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: weige-verge-android-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
