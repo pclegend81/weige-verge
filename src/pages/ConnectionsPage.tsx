@@ -1,14 +1,21 @@
 import React, { useMemo, useState } from "react";
-import { XCircle, Search } from "lucide-react";
+import { Plus, Search, XCircle } from "lucide-react";
+import { QuickRuleModal } from "../components/QuickRuleModal";
 import { apiCloseAllConnections, apiCloseConnection } from "../services/tauri";
+import {
+  extractProcessName,
+  filterConnections,
+  type NetworkFilter,
+} from "../utils/connectionRules";
 import { formatBytes } from "../utils/format";
-import type { ConnectionsResponse } from "../types/weige";
+import type { ConnectionInfo, ConnectionsResponse } from "../types/weige";
 import type { translations } from "../i18n/translations";
 
 interface ConnectionsPageProps {
   t: (typeof translations)["zh"] | (typeof translations)["en"];
   data: ConnectionsResponse | null;
   onRefresh: () => void;
+  onRefreshState: () => Promise<void>;
   notify: (msg: string) => void;
 }
 
@@ -16,30 +23,55 @@ export const ConnectionsPage: React.FC<ConnectionsPageProps> = ({
   t,
   data,
   onRefresh,
+  onRefreshState,
   notify,
 }) => {
   const [search, setSearch] = useState("");
+  const [networkFilter, setNetworkFilter] = useState<NetworkFilter>("all");
+  const [ruleTarget, setRuleTarget] = useState<ConnectionInfo | null>(null);
 
-  const list = useMemo(() => {
-    const items = data?.connections || [];
-    if (!search.trim()) return items;
-    const q = search.toLowerCase();
-    return items.filter(
-      (c) =>
-        c.metadata.host?.toLowerCase().includes(q) ||
-        c.metadata.destinationIP?.toLowerCase().includes(q) ||
-        c.rule?.toLowerCase().includes(q) ||
-        c.chains.join(" ").toLowerCase().includes(q)
-    );
-  }, [data, search]);
+  const rawItems = data?.connections || [];
+  const counts = useMemo(() => {
+    let tcp = 0;
+    let udp = 0;
+    for (const c of rawItems) {
+      const n = (c.metadata.network || "").toLowerCase();
+      if (n === "tcp") tcp++;
+      else if (n === "udp") udp++;
+    }
+    return { all: rawItems.length, tcp, udp };
+  }, [rawItems]);
+
+  const list = useMemo(
+    () => filterConnections(rawItems, search, networkFilter),
+    [rawItems, search, networkFilter]
+  );
 
   return (
     <div>
-      <div className="page-header">
+      <div className="page-header" style={{ flexWrap: "wrap", gap: 10 }}>
         <h1 className="page-title">
           {t.connections.title} ({list.length})
         </h1>
-        <div className="row-gap">
+        <div className="row-gap" style={{ flexWrap: "wrap" }}>
+          <div className="row-gap" style={{ gap: 4 }}>
+            {(
+              [
+                ["all", `${t.connections.filterAll} ${counts.all}`],
+                ["tcp", `TCP ${counts.tcp}`],
+                ["udp", `UDP ${counts.udp}`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`btn btn-sm ${networkFilter === key ? "btn-primary" : ""}`}
+                onClick={() => setNetworkFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <div style={{ position: "relative", flex: "1 1 180px", minWidth: 0 }}>
             <Search
               size={14}
@@ -84,10 +116,11 @@ export const ConnectionsPage: React.FC<ConnectionsPageProps> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           {list.map((c) => {
             const target = c.metadata.host || c.metadata.destinationIP;
+            const procName = extractProcessName(c.metadata.processPath);
             return (
               <div key={c.id} className="card" style={{ padding: "12px 14px" }}>
-                <div className="row-between">
-                  <div style={{ minWidth: 0 }}>
+                <div className="row-between" style={{ gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
                     <div
                       style={{
                         fontWeight: 600,
@@ -103,9 +136,11 @@ export const ConnectionsPage: React.FC<ConnectionsPageProps> = ({
                         marginTop: 6,
                         fontSize: 12,
                         color: "var(--text-secondary)",
+                        flexWrap: "wrap",
                       }}
                     >
                       <span className="badge">{c.metadata.network.toUpperCase()}</span>
+                      {procName && <span className="badge">{procName}</span>}
                       <span className="badge badge-accent">
                         {c.chains.slice().reverse().join(" → ")}
                       </span>
@@ -118,24 +153,46 @@ export const ConnectionsPage: React.FC<ConnectionsPageProps> = ({
                       </span>
                     </div>
                   </div>
-                  <button
-                    className="btn btn-sm btn-danger"
-                    onClick={async () => {
-                      try {
-                        await apiCloseConnection(c.id);
-                        onRefresh();
-                      } catch (e) {
-                        notify(String(e));
-                      }
-                    }}
-                  >
-                    <XCircle size={13} />
-                  </button>
+                  <div className="row-gap" style={{ flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title={t.connections.addRule}
+                      onClick={() => setRuleTarget(c)}
+                    >
+                      <Plus size={13} />
+                      {t.connections.addRule}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      onClick={async () => {
+                        try {
+                          await apiCloseConnection(c.id);
+                          onRefresh();
+                        } catch (e) {
+                          notify(String(e));
+                        }
+                      }}
+                    >
+                      <XCircle size={13} />
+                    </button>
+                  </div>
                 </div>
               </div>
             );
           })}
         </div>
+      )}
+
+      {ruleTarget && (
+        <QuickRuleModal
+          t={t}
+          connection={ruleTarget}
+          onClose={() => setRuleTarget(null)}
+          onAdded={onRefreshState}
+          notify={notify}
+        />
       )}
     </div>
   );

@@ -11,6 +11,8 @@ import {
   Shield,
   Stethoscope,
 } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { APP_VERSION } from "./version";
 import { translations } from "./i18n/translations";
 import {
   apiGetConnections,
@@ -138,6 +140,32 @@ export const App: React.FC = () => {
   useEffect(() => {
     refreshState();
   }, [refreshState]);
+
+  useEffect(() => {
+    if (isPreviewMockMode()) return;
+    let active = true;
+    const unsubs: Array<() => void> = [];
+    listen("weige-state-changed", () => {
+      if (active) refreshState();
+    })
+      .then((unlisten) => {
+        if (active) unsubs.push(unlisten);
+        else unlisten();
+      })
+      .catch(() => {});
+    listen<string>("weige-tray-notice", (e) => {
+      if (active && e.payload) notify(String(e.payload));
+    })
+      .then((unlisten) => {
+        if (active) unsubs.push(unlisten);
+        else unlisten();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unsubs.forEach((fn) => fn());
+    };
+  }, [refreshState, notify]);
 
   // Apply light / dark theme attribute
   useEffect(() => {
@@ -580,7 +608,9 @@ export const App: React.FC = () => {
           <img className="brand-logo" src="/app-icon.png" alt="Weige Verge" />
           <div>
             <div className="brand-title">{t.appName}</div>
-            <div className="brand-sub">{t.coreName}</div>
+            <div className="brand-sub">
+              {t.coreName} · v{state.status.app_version || APP_VERSION}
+            </div>
           </div>
         </div>
 
@@ -632,6 +662,9 @@ export const App: React.FC = () => {
               style={{ width: 28, height: 28, borderRadius: 8 }}
             />
             <strong>{t.appName}</strong>
+            <span className="badge badge-accent" style={{ fontSize: 11 }}>
+              v{state.status.app_version || APP_VERSION}
+            </span>
           </div>
           <span
             className={`badge ${state.status.core_running ? "badge-ok" : "badge-err"}`}
@@ -792,6 +825,7 @@ export const App: React.FC = () => {
               t={t}
               data={connections}
               onRefresh={() => apiGetConnections().then(setConnections).catch(() => {})}
+              onRefreshState={refreshState}
               notify={notify}
             />
           )}
@@ -830,6 +864,7 @@ export const App: React.FC = () => {
                 config={state.config}
                 status={state.status}
                 onSaveConfig={handleSaveConfig}
+                onRefreshState={refreshState}
                 onAutoLaunchChanged={handleSyncAutoLaunchLocal}
                 onOpenRouter={() => selectTab("router")}
                 notify={notify}

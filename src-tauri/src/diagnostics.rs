@@ -1150,11 +1150,16 @@ pub fn reap_check_browsers() {
     }
 }
 
-fn build_probe_client(cfg: &AppConfig, use_proxy: bool) -> Result<reqwest::Client, String> {
+fn new_probe_client_builder(
+    cfg: &AppConfig,
+    use_proxy: bool,
+) -> Result<reqwest::ClientBuilder, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
+        // gemini.google.com 等站点的 CSP / Reporting 响应头超过 30 KB，大于 h2 默认 16 KB 上限会被服务端 RST_STREAM 断流
+        .http2_max_header_list_size(512 * 1024)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36");
 
     if use_proxy {
@@ -1165,13 +1170,33 @@ fn build_probe_client(cfg: &AppConfig, use_proxy: bool) -> Result<reqwest::Clien
     } else {
         builder = builder.no_proxy();
     }
-    builder.build().map_err(|e| format!("创建诊断 HTTP 客户端失败: {}", e))
+    Ok(builder)
+}
+
+fn build_probe_client(cfg: &AppConfig, use_proxy: bool) -> Result<reqwest::Client, String> {
+    new_probe_client_builder(cfg, use_proxy)?
+        .build()
+        .map_err(|e| format!("创建诊断 HTTP 客户端失败: {}", e))
 }
 
 async fn validate_custom_check_url(raw: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|_| "无效的 HTTP/HTTPS URL".to_string())?;
     crate::profile::validate_public_url_dns(&parsed).await?;
     Ok(parsed)
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error;
+    let mut parts = vec![err.to_string()];
+    let mut cur: Option<&(dyn Error + 'static)> = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.last().is_some_and(|prev| prev == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
 }
 
 async fn probe_get_safe(
@@ -1188,25 +1213,13 @@ async fn probe_get_safe(
         {
             return Err("已拦截诊断请求访问内网或非 HTTP(S) 目标 (SSRF 防护)".to_string());
         }
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .tcp_nodelay(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36");
+        let mut builder = new_probe_client_builder(cfg, use_proxy)?;
         if strict_dns || !use_proxy {
             if let Some((host_name, validated)) =
                 crate::profile::validate_public_url_dns(&current_url).await?
             {
                 builder = builder.resolve_to_addrs(&host_name, &validated);
             }
-        }
-        if use_proxy {
-            let proxy_url = format!("http://127.0.0.1:{}", cfg.mixed_port);
-            let proxy = reqwest::Proxy::all(&proxy_url)
-                .map_err(|e| format!("构建本地代理客户端失败: {}", e))?;
-            builder = builder.proxy(proxy);
-        } else {
-            builder = builder.no_proxy();
         }
         let client = builder
             .build()
@@ -1215,7 +1228,7 @@ async fn probe_get_safe(
             .get(current_url.clone())
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format_reqwest_error(&e))?;
         if resp.status().is_redirection() {
             if hop >= 5 {
                 return Err("HTTP 重定向次数过多（已超过 5 次限制）".to_string());
@@ -2518,6 +2531,7 @@ mod tests {
 
         let status = RuntimeStatus {
             core_running: true,
+            app_version: crate::models::APP_VERSION.to_string(),
             core_version: "test".to_string(),
             system_proxy: true,
             tun_mode: true,

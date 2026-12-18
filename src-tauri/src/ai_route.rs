@@ -60,13 +60,8 @@ pub const DOMESTIC_PROCESS_NAMES: &[&str] = &[
     "TranscodeBridge.exe",
     "WemeetUpdateSvc.exe",
     "DingTalk.exe",
-    "wps.exe",
-    "et.exe",
-    "wpp.exe",
-    "wpspdf.exe",
-    "ksolaunch.exe",
-    "wpscloudsvr.exe",
-    "wpsupdate.exe",
+    // WPS（wps.exe / wpscloudsvr.exe 等不再整进程强制 DIRECT，避免国际版或海外接口 ap.wps.com / global.wps.com
+    // 在规则模式下无法走代理导致超时；WPS 国内云文档与账号域仍通过 wps.cn / kdocs.cn / wpscdn.cn 走 DIRECT）
     "ToDesk.exe",
     "ToDesk_Service.exe",
     // 国内 AI 与语音助手
@@ -2099,6 +2094,10 @@ rules:
         assert!(rules.contains(&"PROCESS-NAME,WMExternal.exe,DIRECT"));
         assert!(rules.contains(&"PROCESS-NAME,wemeetapp.exe,DIRECT"));
         assert!(rules.contains(&"PROCESS-NAME,DingTalk.exe,DIRECT"));
+        assert!(!rules.contains(&"PROCESS-NAME,wps.exe,DIRECT"));
+        assert!(!rules.contains(&"PROCESS-NAME,wpscloudsvr.exe,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,wps.cn,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,kdocs.cn,DIRECT"));
         assert!(rules.contains(&"PROCESS-NAME,Doubao.exe,DIRECT"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,larkoffice.com,DIRECT"));
         assert!(rules.contains(&"DOMAIN-SUFFIX,psbc.com,DIRECT"));

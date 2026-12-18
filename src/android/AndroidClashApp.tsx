@@ -277,6 +277,7 @@ export const AndroidClashApp: React.FC<AndroidClashAppProps> = ({
             data={connections}
             onBack={handleBackFromSubPage}
             onRefresh={onRefreshConnections}
+            onRefreshState={onRefreshState}
             notify={notify}
           />
         </div>

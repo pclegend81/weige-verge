@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, Edit3, FileUp, Plus, Search, Shield, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Edit3, FileUp, Layers, Plus, RefreshCw, Search, Shield, Trash2 } from "lucide-react";
 import {
   addCustomRule,
+  apiGetRuleProviders,
   apiGetRules,
+  apiUpdateRuleProvider,
   deleteCustomRule,
   listAvailablePolicies,
   moveCustomRule,
@@ -10,7 +12,7 @@ import {
   updateCustomRule,
 } from "../services/tauri";
 import { QxImportModal } from "../components/QxImportModal";
-import type { CustomRuleItem, RuleInfo } from "../types/weige";
+import type { CustomRuleItem, RuleInfo, RuleProviderInfo } from "../types/weige";
 import type { translations } from "../i18n/translations";
 
 interface RulesPageProps {
@@ -47,6 +49,8 @@ export const RulesPage: React.FC<RulesPageProps> = ({
   notify,
 }) => {
   const [rules, setRules] = useState<RuleInfo[]>([]);
+  const [ruleProviders, setRuleProviders] = useState<RuleProviderInfo[]>([]);
+  const [updatingProvider, setUpdatingProvider] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [qxOpen, setQxOpen] = useState(false);
 
@@ -67,11 +71,15 @@ export const RulesPage: React.FC<RulesPageProps> = ({
   const loadRules = () => {
     if (!coreRunning) {
       setRules([]);
+      setRuleProviders([]);
       return;
     }
     apiGetRules()
       .then(setRules)
       .catch(() => setRules([]));
+    apiGetRuleProviders()
+      .then((m) => setRuleProviders(Object.values(m)))
+      .catch(() => setRuleProviders([]));
   };
 
   useEffect(() => {
@@ -319,6 +327,85 @@ export const RulesPage: React.FC<RulesPageProps> = ({
           </div>
         )}
       </div>
+
+      {/* External Rule Providers Card */}
+      {ruleProviders.length > 0 && (
+        <div className="card">
+          <div className="card-title">
+            <span className="row-gap">
+              <Layers size={16} />
+              外部规则集 (Rule Providers)
+            </span>
+            <button
+              className="btn btn-sm"
+              disabled={updatingProvider === "__all__"}
+              onClick={async () => {
+                setUpdatingProvider("__all__");
+                try {
+                  for (const rp of ruleProviders) {
+                    await apiUpdateRuleProvider(rp.name);
+                  }
+                  loadRules();
+                  notify(`已更新全部 ${ruleProviders.length} 个规则集`);
+                } catch (e) {
+                  notify(String(e));
+                } finally {
+                  setUpdatingProvider(null);
+                }
+              }}
+            >
+              <RefreshCw size={13} />
+              全部更新 ({ruleProviders.length})
+            </button>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {ruleProviders.map((rp) => (
+              <div
+                key={rp.name}
+                className="row-between"
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background: "var(--bg-input)",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div className="row-gap" style={{ fontSize: 12 }}>
+                  <strong>{rp.name}</strong>
+                  <span className="badge">{rp.behavior}</span>
+                  <span className="badge">{rp.vehicleType}</span>
+                  <span className="badge badge-accent">{rp.ruleCount} 条</span>
+                  {rp.updatedAt && (
+                    <span style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                      {new Date(rp.updatedAt).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                <button
+                  className="btn btn-sm"
+                  disabled={updatingProvider === rp.name || updatingProvider === "__all__"}
+                  onClick={async () => {
+                    setUpdatingProvider(rp.name);
+                    try {
+                      await apiUpdateRuleProvider(rp.name);
+                      loadRules();
+                      notify(`规则集 ${rp.name} 已更新`);
+                    } catch (e) {
+                      notify(String(e));
+                    } finally {
+                      setUpdatingProvider(null);
+                    }
+                  }}
+                >
+                  <RefreshCw size={12} />
+                  更新
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Active Core Rules List */}
       {filtered.length === 0 ? (

@@ -221,6 +221,36 @@ impl AppState {
         push_log_to_deque(&mut guard, level, msg);
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub fn ensure_system_proxy_guard(&self) -> Result<bool, String> {
+        if self.exit_cleaned.load(Ordering::SeqCst) || self.handover_exiting.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let _tx = lock_unpoisoned(&self.config_tx_lock);
+        if self.exit_cleaned.load(Ordering::SeqCst) || self.handover_exiting.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let cfg = lock_unpoisoned(&self.config).clone();
+        if !cfg.system_proxy {
+            return Ok(false);
+        }
+        let (sys_enabled, sys_server) = sysproxy::get_system_proxy();
+        if sys_enabled && sysproxy::proxy_server_matches_port(&sys_server, cfg.mixed_port) {
+            return Ok(false);
+        }
+        sysproxy::set_system_proxy(true, "127.0.0.1", cfg.mixed_port)?;
+        self.push_log(
+            "warning",
+            &format!(
+                "系统代理守卫：检测到系统代理被外部变更或关闭（原状态: {}, 原地址: {}），已自动恢复为 127.0.0.1:{}",
+                if sys_enabled { "开启" } else { "关闭" },
+                if sys_server.trim().is_empty() { "空" } else { sys_server.trim() },
+                cfg.mixed_port
+            ),
+        );
+        Ok(true)
+    }
+
     pub fn start_watchdog(state_arc: Arc<AppState>) {
         std::thread::spawn(move || {
             let mut consecutive_failures: u32 = 0;
@@ -749,7 +779,7 @@ impl AppState {
             };
             let (sys_enabled, sys_server) = sysproxy::get_system_proxy();
             let weige_sys_proxy = sys_enabled
-                && sys_server.contains(&format!(":{}", cfg.mixed_port));
+                && sysproxy::proxy_server_matches_port(&sys_server, cfg.mixed_port);
             let last_error = lock_unpoisoned(&self.last_error).clone();
 
             let is_admin = crate::elevation::is_elevated();
@@ -757,7 +787,8 @@ impl AppState {
 
             RuntimeStatus {
                 core_running: running,
-                core_version: "Weige Core 1.0.0".to_string(),
+                app_version: crate::models::APP_VERSION.to_string(),
+                core_version: format!("Weige Core v{} (Mihomo 1.19.35)", crate::models::APP_VERSION),
                 system_proxy: if cfg!(any(target_os = "windows", target_os = "macos")) {
                     weige_sys_proxy
                 } else {
@@ -812,7 +843,8 @@ impl AppState {
         let private_dns_server = resp.as_ref().and_then(|r| r.private_dns_server.clone());
         RuntimeStatus {
             core_running: resp.as_ref().map(|r| r.core_running).unwrap_or(false),
-            core_version: "Weige Core 1.0.0 (Android)".to_string(),
+            app_version: crate::models::APP_VERSION.to_string(),
+            core_version: format!("Weige Core v{} (Android)", crate::models::APP_VERSION),
             system_proxy: false,
             tun_mode: cfg.tun_mode,
             vpn_active,

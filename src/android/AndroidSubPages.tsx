@@ -27,9 +27,16 @@ import {
   toggleCustomRule,
   updateCustomRule,
 } from "../services/tauri";
+import { QuickRuleModal } from "../components/QuickRuleModal";
 import { QxImportModal } from "../components/QxImportModal";
+import {
+  extractProcessName,
+  filterConnections,
+  type NetworkFilter,
+} from "../utils/connectionRules";
 import { formatBytes } from "../utils/format";
 import type {
+  ConnectionInfo,
   ConnectionsResponse,
   CoreLogLine,
   CustomRuleItem,
@@ -493,22 +500,29 @@ export const AndroidConnectionsSubPage: React.FC<{
   data: ConnectionsResponse | null;
   onBack: () => void;
   onRefresh: () => void;
+  onRefreshState: () => Promise<void>;
   notify: (msg: string) => void;
-}> = ({ t, data, onBack, onRefresh, notify }) => {
+}> = ({ t, data, onBack, onRefresh, onRefreshState, notify }) => {
   const [search, setSearch] = useState("");
+  const [networkFilter, setNetworkFilter] = useState<NetworkFilter>("all");
+  const [ruleTarget, setRuleTarget] = useState<ConnectionInfo | null>(null);
 
-  const list = useMemo(() => {
-    const items = data?.connections || [];
-    if (!search.trim()) return items;
-    const q = search.toLowerCase();
-    return items.filter(
-      (c) =>
-        c.metadata.host?.toLowerCase().includes(q) ||
-        c.metadata.destinationIP?.toLowerCase().includes(q) ||
-        c.rule?.toLowerCase().includes(q) ||
-        c.chains.join(" ").toLowerCase().includes(q)
-    );
-  }, [data, search]);
+  const rawItems = data?.connections || [];
+  const counts = useMemo(() => {
+    let tcp = 0;
+    let udp = 0;
+    for (const c of rawItems) {
+      const n = (c.metadata.network || "").toLowerCase();
+      if (n === "tcp") tcp++;
+      else if (n === "udp") udp++;
+    }
+    return { all: rawItems.length, tcp, udp };
+  }, [rawItems]);
+
+  const list = useMemo(
+    () => filterConnections(rawItems, search, networkFilter),
+    [rawItems, search, networkFilter]
+  );
 
   return (
     <>
@@ -567,6 +581,25 @@ export const AndroidConnectionsSubPage: React.FC<{
           </div>
         </div>
 
+        <div className="row-gap" style={{ gap: 6, flexWrap: "wrap" }}>
+          {(
+            [
+              ["all", `${t.connections.filterAll} ${counts.all}`],
+              ["tcp", `TCP ${counts.tcp}`],
+              ["udp", `UDP ${counts.udp}`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn btn-sm ${networkFilter === key ? "btn-primary" : ""}`}
+              onClick={() => setNetworkFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         <input
           className="input"
           style={{ borderRadius: 12 }}
@@ -582,9 +615,10 @@ export const AndroidConnectionsSubPage: React.FC<{
         ) : (
           list.map((c) => {
             const target = c.metadata.host || c.metadata.destinationIP;
+            const procName = extractProcessName(c.metadata.processPath);
             return (
               <div key={c.id} className="ac-card" style={{ padding: "11px 13px" }}>
-                <div className="row-between" style={{ alignItems: "flex-start" }}>
+                <div className="row-between" style={{ alignItems: "flex-start", gap: 8 }}>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div
                       style={{
@@ -602,9 +636,11 @@ export const AndroidConnectionsSubPage: React.FC<{
                         gap: 5,
                         fontSize: 11.5,
                         color: "var(--m3-text-sub)",
+                        flexWrap: "wrap",
                       }}
                     >
                       <span className="badge">{c.metadata.network.toUpperCase()}</span>
+                      {procName && <span className="badge">{procName}</span>}
                       <span className="badge badge-accent">
                         {c.chains.slice().reverse().join(" → ")}
                       </span>
@@ -617,21 +653,42 @@ export const AndroidConnectionsSubPage: React.FC<{
                       {c.rulePayload ? ` (${c.rulePayload})` : ""}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="ac-icon-btn"
-                    style={{ width: 32, height: 32, color: "var(--danger)" }}
-                    onClick={async () => {
-                      await apiCloseConnection(c.id);
-                      onRefresh();
-                    }}
-                  >
-                    <XCircle size={16} />
-                  </button>
+                  <div className="row-gap" style={{ gap: 2, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="ac-icon-btn"
+                      style={{ width: 32, height: 32, color: "var(--accent)" }}
+                      title={t.connections.addRule}
+                      onClick={() => setRuleTarget(c)}
+                    >
+                      <Plus size={16} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ac-icon-btn"
+                      style={{ width: 32, height: 32, color: "var(--danger)" }}
+                      onClick={async () => {
+                        await apiCloseConnection(c.id);
+                        onRefresh();
+                      }}
+                    >
+                      <XCircle size={16} />
+                    </button>
+                  </div>
                 </div>
               </div>
             );
           })
+        )}
+
+        {ruleTarget && (
+          <QuickRuleModal
+            t={t}
+            connection={ruleTarget}
+            onClose={() => setRuleTarget(null)}
+            onAdded={onRefreshState}
+            notify={notify}
+          />
         )}
       </div>
     </>

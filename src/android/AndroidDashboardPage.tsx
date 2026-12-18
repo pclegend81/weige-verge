@@ -24,6 +24,7 @@ import {
   isPreviewMockMode,
   runNetworkDiagnostics,
 } from "../services/tauri";
+import { APP_VERSION } from "../version";
 import { formatBytes } from "../utils/format";
 import type {
   AiNodeCandidate,
@@ -320,6 +321,12 @@ export const AndroidDashboardPage: React.FC<AndroidDashboardPageProps> = ({
             style={{ width: 32, height: 32, borderRadius: 10, flexShrink: 0 }}
           />
           <span className="ac-appbar-title">{t.appName}</span>
+          <span
+            className="ac-mode-pill"
+            style={{ marginLeft: 6, fontSize: 11, padding: "2px 8px" }}
+          >
+            v{status.app_version || APP_VERSION}
+          </span>
           {isPreviewMockMode() && (
             <span className="ac-mode-pill" style={{ marginLeft: 6, color: "var(--warning)" }}>
               预览模式

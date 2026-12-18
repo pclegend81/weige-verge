@@ -45,6 +45,62 @@ pub struct AppConfig {
     /// 将本机共享为加密 Shadowsocks 国内出口节点（供异地或同网段设备连接，支持向日葵等国内业务直连）
     #[serde(default)]
     pub share_node: ShareNodeConfig,
+    /// 轻量模式：关闭主窗口时释放 WebView 渲染内存仅保留托盘与内核，再次打开时自动重建窗口
+    #[serde(default)]
+    pub lightweight_mode: bool,
+    /// WebDAV 云备份同步配置
+    #[serde(default)]
+    pub webdav: WebDavConfig,
+    /// 全局覆写配置（DNS / Fake-IP / 自定义 Hosts / 全局 Merge YAML）
+    #[serde(default)]
+    pub global_override: GlobalOverrideConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct WebDavConfig {
+    pub url: String,
+    pub username: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GlobalOverrideConfig {
+    pub dns_override_enabled: bool,
+    /// "fake-ip" | "redir-host"
+    pub enhanced_mode: String,
+    pub fake_ip_range: String,
+    pub custom_hosts: Vec<String>,
+    pub merge_yaml_enabled: bool,
+}
+
+impl Default for GlobalOverrideConfig {
+    fn default() -> Self {
+        Self {
+            dns_override_enabled: false,
+            enhanced_mode: "fake-ip".to_string(),
+            fake_ip_range: "198.18.0.1/16".to_string(),
+            custom_hosts: Vec::new(),
+            merge_yaml_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDavBackupEntry {
+    pub name: String,
+    pub size: u64,
+    pub modified: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UwpAppInfo {
+    pub sid: String,
+    pub name: String,
+    pub display_name: String,
+    pub exempted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -258,6 +314,9 @@ impl Default for AppConfig {
             auto_match_node_region: true,
             router: RouterConfig::default(),
             share_node: ShareNodeConfig::default(),
+            lightweight_mode: false,
+            webdav: WebDavConfig::default(),
+            global_override: GlobalOverrideConfig::default(),
         }
     }
 }
@@ -312,9 +371,17 @@ impl Default for ProfileItem {
     }
 }
 
+pub const APP_VERSION: &str = "2026121801";
+
+fn default_app_version() -> String {
+    APP_VERSION.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeStatus {
     pub core_running: bool,
+    #[serde(default = "default_app_version")]
+    pub app_version: String,
     pub core_version: String,
     pub system_proxy: bool,
     pub tun_mode: bool,

@@ -83,6 +83,8 @@ pub const AUTO_LAUNCH_TASK_NAME: &str = "WeigeVergeAutoLaunch";
 const ELEVATION_REG_KEY: &str = "Software\\WeigeVerge";
 #[cfg(target_os = "windows")]
 const ELEVATION_REG_VAL: &str = "ElevatedTaskExe";
+#[cfg(target_os = "windows")]
+const AUTO_LAUNCH_REG_VAL: &str = "AutoLaunchTaskExe";
 
 #[cfg(target_os = "windows")]
 fn ps_single_quote(s: &str) -> String {
@@ -114,29 +116,39 @@ fn run_powershell_elevated_helper(script: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn read_recorded_task_exe() -> Option<String> {
+fn read_recorded_reg_exe(val_name: &str) -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu.open_subkey(ELEVATION_REG_KEY).ok()?;
-    key.get_value::<String, _>(ELEVATION_REG_VAL)
+    key.get_value::<String, _>(val_name)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
 #[cfg(target_os = "windows")]
-fn write_recorded_task_exe(exe: Option<&str>) {
+fn write_recorded_reg_exe(val_name: &str, exe: Option<&str>) {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Some(path) = exe {
         if let Ok((key, _)) = hkcu.create_subkey(ELEVATION_REG_KEY) {
-            let _ = key.set_value(ELEVATION_REG_VAL, &path);
+            let _ = key.set_value(val_name, &path);
         }
     } else if let Ok(key) = hkcu.open_subkey_with_flags(ELEVATION_REG_KEY, winreg::enums::KEY_WRITE) {
-        let _ = key.delete_value(ELEVATION_REG_VAL);
+        let _ = key.delete_value(val_name);
     }
+}
+
+#[cfg(target_os = "windows")]
+fn read_recorded_task_exe() -> Option<String> {
+    read_recorded_reg_exe(ELEVATION_REG_VAL)
+}
+
+#[cfg(target_os = "windows")]
+fn write_recorded_task_exe(exe: Option<&str>) {
+    write_recorded_reg_exe(ELEVATION_REG_VAL, exe);
 }
 
 /// 在已取得管理员权限的实例中注册/更新最高权限计划任务（以后双击或开机自启均可免 UAC 直接提权）
@@ -190,13 +202,15 @@ pub fn set_elevated_auto_launch_task(enable: bool) -> Result<(), String> {
             .args(["/Delete", "/TN", AUTO_LAUNCH_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
+        write_recorded_reg_exe(AUTO_LAUNCH_REG_VAL, None);
         return Ok(());
     }
     if !is_elevated() {
         return Err("未处于管理员权限，暂无法创建最高权限开机自启任务".to_string());
     }
     let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {}", e))?;
-    let escaped_exe = ps_single_quote(&exe.to_string_lossy());
+    let exe_str = exe.to_string_lossy().to_string();
+    let escaped_exe = ps_single_quote(&exe_str);
     let script = format!(
         "$exe = '{exe}'; \
          $act = New-ScheduledTaskAction -Execute $exe -Argument '--silent --from-task'; \
@@ -208,7 +222,9 @@ pub fn set_elevated_auto_launch_task(enable: bool) -> Result<(), String> {
         exe = escaped_exe,
         task = AUTO_LAUNCH_TASK_NAME
     );
-    run_powershell_elevated_helper(&script)
+    run_powershell_elevated_helper(&script)?;
+    write_recorded_reg_exe(AUTO_LAUNCH_REG_VAL, Some(&exe_str));
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -220,6 +236,19 @@ pub fn is_elevated_auto_launch_task_enabled() -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_elevated_auto_launch_task_up_to_date() -> bool {
+    if !is_elevated_auto_launch_task_enabled() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    read_recorded_reg_exe(AUTO_LAUNCH_REG_VAL)
+        .as_deref()
+        .is_some_and(|recorded| recorded.eq_ignore_ascii_case(&exe.to_string_lossy()))
 }
 
 /// 若已注册指向当前 exe 的免弹窗提权任务，尝试静默触发并返回 true
@@ -656,6 +685,116 @@ pub fn conflicting_from_process_names(names: &[String]) -> Vec<String> {
     found
 }
 
+
+#[cfg(any(target_os = "windows", test))]
+fn is_valid_uwp_sid(sid: &str) -> bool {
+    let clean = sid.trim();
+    clean.starts_with("S-1-15-2-")
+        && clean.len() > 10
+        && clean.len() <= 128
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == 'S' || c == '-')
+}
+
+#[cfg(target_os = "windows")]
+pub fn list_uwp_apps() -> Result<Vec<crate::models::UwpAppInfo>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let script = r#"
+$exemptRaw = (& CheckNetIsolation.exe LoopbackExempt -s 2>$null) -join "`n"
+$exemptSet = @{}
+foreach ($m in [regex]::Matches($exemptRaw, 'S-1-15-2-[0-9-]+')) {
+  $exemptSet[$m.Value] = $true
+}
+$rows = @()
+$regPath = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings'
+if (Test-Path $regPath) {
+  Get-ChildItem $regPath -ErrorAction SilentlyContinue | ForEach-Object {
+    $sid = [string]$_.PSChildName
+    if ($sid -match '^S-1-15-2-[0-9-]+$') {
+      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+      $moniker = [string]$p.Moniker
+      $disp = [string]$p.DisplayName
+      $friendly = if ($disp -and -not $disp.StartsWith('@{')) { $disp } elseif ($moniker) { ($moniker -split '_')[0] } else { $sid }
+      $rows += [PSCustomObject]@{
+        sid = $sid
+        name = if ($moniker) { $moniker } else { $sid }
+        display_name = $friendly
+        exempted = [bool]$exemptSet.ContainsKey($sid)
+      }
+    }
+  }
+}
+$rows | Sort-Object @{E={$_.exempted};Descending=$true}, display_name | ConvertTo-Json -Compress
+"#;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("枚举 UWP 应用失败: {}", e))?;
+    if !out.status.success() {
+        return Err("读取本机 UWP 应用列表失败".to_string());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().trim_start_matches('\u{feff}').to_string();
+    if raw.is_empty() || raw == "null" {
+        return Ok(Vec::new());
+    }
+    if raw.starts_with('[') {
+        serde_json::from_str(&raw).map_err(|e| format!("解析 UWP 列表失败: {}", e))
+    } else {
+        let single: crate::models::UwpAppInfo =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 UWP 应用失败: {}", e))?;
+        Ok(vec![single])
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_uwp_apps() -> Result<Vec<crate::models::UwpAppInfo>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_uwp_loopback_exempt(sids: &[String], enable: bool) -> Result<usize, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    if !is_elevated() {
+        return Err("修改 Windows UWP 回环豁免需要管理员权限，请先点击首页「以管理员身份重启」。".to_string());
+    }
+    let mode_flag = if enable { "-a" } else { "-d" };
+    let mut updated = 0usize;
+    for raw_sid in sids {
+        let sid = raw_sid.trim();
+        if !is_valid_uwp_sid(sid) {
+            return Err(format!("包含非法的 UWP SID: {}", sid));
+        }
+        let param = format!("-p={}", sid);
+        let out = std::process::Command::new("CheckNetIsolation.exe")
+            .args(["LoopbackExempt", mode_flag, &param])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 CheckNetIsolation.exe 失败: {}", e))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(format!(
+                "设置 UWP 回环豁免失败 ({}): {}",
+                sid,
+                if !err.is_empty() { err } else { stdout }
+            ));
+        }
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_uwp_loopback_exempt(_sids: &[String], _enable: bool) -> Result<usize, String> {
+    Err("UWP 回环代理豁免仅支持 Windows 平台".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +834,12 @@ mod tests {
             conflicting_macos_from_process_names(&procs),
             vec!["Clash Verge".to_string(), "Surge".to_string()]
         );
+    }
+
+    #[test]
+    fn test_uwp_sid_validation() {
+        assert!(is_valid_uwp_sid("S-1-15-2-3624051433-2125758914-1423191267-1740899205-1073925389-3782572162-737981194"));
+        assert!(!is_valid_uwp_sid("S-1-5-18"));
+        assert!(!is_valid_uwp_sid("S-1-15-2-1234; calc.exe"));
     }
 }

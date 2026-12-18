@@ -23,7 +23,7 @@ android {
         minSdk = 24
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionName = "2026121801"
         // Default to arm64-v8a for slim real-device builds; override with -PabiList=arm64-v8a,x86_64 if needed
         val abiListProp = (project.findProperty("abiList") as String?)
             ?.split(',')

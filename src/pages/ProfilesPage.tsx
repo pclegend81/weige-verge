@@ -46,7 +46,7 @@ const UA_PRESETS: Array<{ label: string; value: string }> = [
   },
   {
     label: "Clash / Mihomo（Verge / Party / Sparkle / FlClash / Clash Mi）",
-    value: "WeigeVerge/1.0.0 mihomo/1.19.34",
+    value: "WeigeVerge/2026121801 mihomo/1.19.35",
   },
   {
     label: "ClashMetaForAndroid (CMFA)",
@@ -153,6 +153,7 @@ export const ProfilesPage: React.FC<ProfilesPageProps> = ({
   const [metaUseProxy, setMetaUseProxy] = useState(false);
   const [metaInsecureCert, setMetaInsecureCert] = useState(false);
   const [metaInsecureNodes, setMetaInsecureNodes] = useState(false);
+  const [metaUpdateInterval, setMetaUpdateInterval] = useState("0");
 
   const runImportRaw = useCallback(
     async (
@@ -513,6 +514,7 @@ export const ProfilesPage: React.FC<ProfilesPageProps> = ({
     setMetaUseProxy(!!item.use_proxy);
     setMetaInsecureCert(!!item.allow_invalid_cert);
     setMetaInsecureNodes(!!item.allow_insecure_nodes);
+    setMetaUpdateInterval(String(item.update_interval || 0));
   };
 
   const handleSaveMeta = async () => {
@@ -527,6 +529,7 @@ export const ProfilesPage: React.FC<ProfilesPageProps> = ({
         useProxy: metaUseProxy,
         allowInvalidCert: metaInsecureCert,
         allowInsecureNodes: metaInsecureNodes,
+        updateInterval: Number(metaUpdateInterval) || 0,
       });
       setMetaItem(null);
       await onRefreshState();
@@ -980,6 +983,11 @@ export const ProfilesPage: React.FC<ProfilesPageProps> = ({
                 )}
                 <div>
                   {t.profiles.updatedAt}: {new Date(p.updated * 1000).toLocaleString()}
+                  {p.profile_type === "remote" && p.update_interval && p.update_interval > 0 && (
+                    <span className="badge badge-accent" style={{ marginLeft: 8 }}>
+                      自动更新 {Math.round(p.update_interval / 3600)}h
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="row-gap">
@@ -1130,6 +1138,20 @@ export const ProfilesPage: React.FC<ProfilesPageProps> = ({
                     value={metaTimeout}
                     onChange={(e) => setMetaTimeout(e.target.value)}
                   />
+                </div>
+                <div>
+                  <div style={{ fontSize: 12, marginBottom: 4 }}>定时自动更新间隔</div>
+                  <select
+                    className="select"
+                    value={metaUpdateInterval}
+                    onChange={(e) => setMetaUpdateInterval(e.target.value)}
+                  >
+                    <option value="0">关闭（仅手动更新）</option>
+                    <option value="21600">每 6 小时自动更新</option>
+                    <option value="43200">每 12 小时自动更新</option>
+                    <option value="86400">每 24 小时自动更新（推荐）</option>
+                    <option value="259200">每 72 小时自动更新</option>
+                  </select>
                 </div>
                 <div className="switch-row">
                   <span className="switch-label" style={{ fontSize: 13 }}>

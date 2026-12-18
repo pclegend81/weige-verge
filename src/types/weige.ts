@@ -96,6 +96,59 @@ export interface AppConfig {
   auto_match_node_region: boolean;
   router?: RouterConfig;
   share_node?: ShareNodeConfig;
+  lightweight_mode?: boolean;
+  webdav?: WebDavConfig;
+  global_override?: GlobalOverrideConfig;
+}
+
+export interface WebDavConfig {
+  url: string;
+  username: string;
+  password: string;
+}
+
+export interface GlobalOverrideConfig {
+  dns_override_enabled: boolean;
+  enhanced_mode: "fake-ip" | "redir-host";
+  fake_ip_range: string;
+  custom_hosts: string[];
+  merge_yaml_enabled: boolean;
+}
+
+export interface WebDavBackupEntry {
+  name: string;
+  size: number;
+  modified: string;
+}
+
+export interface UwpAppInfo {
+  sid: string;
+  name: string;
+  display_name: string;
+  exempted: boolean;
+}
+
+export interface ProxyProviderInfo {
+  name: string;
+  type: string;
+  vehicleType: string;
+  proxies?: ProxyInfo[];
+  updatedAt?: string;
+  subscriptionInfo?: {
+    Upload?: number;
+    Download?: number;
+    Total?: number;
+    Expire?: number;
+  };
+}
+
+export interface RuleProviderInfo {
+  name: string;
+  type: string;
+  vehicleType: string;
+  behavior: string;
+  ruleCount: number;
+  updatedAt?: string;
 }
 
 export interface ShareNodeConfig {
@@ -259,6 +312,7 @@ export interface DiagnosticsReport {
 
 export interface RuntimeStatus {
   core_running: boolean;
+  app_version?: string;
   core_version: string;
   system_proxy: boolean;
   tun_mode: boolean;

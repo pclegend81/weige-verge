@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { APP_VERSION } from "../version";
 import type {
   AiNodeCandidate,
   AppConfig,
@@ -12,16 +13,21 @@ import type {
   ProfileItem,
   ProxyChainItem,
   ProxyInfo,
+  ProxyProviderInfo,
   QxImportReport,
   RegionSyncResult,
   RouterConfig,
   RouterStatus,
   RuleInfo,
+  RuleProviderInfo,
   RuntimeStatus,
   SelectProxyResponse,
   ShareNodeInfo,
   TroubleshootReport,
   TunPreflight,
+  UwpAppInfo,
+  WebDavBackupEntry,
+  WebDavConfig,
 } from "../types/weige";
 
 const hasTauriRuntime = (): boolean =>
@@ -79,6 +85,19 @@ let previewConfig: AppConfig = {
     dns_secondary: "",
     auto_allow_lan: true,
     static_leases: [],
+  },
+  lightweight_mode: false,
+  webdav: {
+    url: "",
+    username: "",
+    password: "",
+  },
+  global_override: {
+    dns_override_enabled: false,
+    enhanced_mode: "fake-ip",
+    fake_ip_range: "198.18.0.1/16",
+    custom_hosts: [],
+    merge_yaml_enabled: false,
   },
 };
 
@@ -140,7 +159,8 @@ const buildPreviewStatus = (): RuntimeStatus => {
   const android = isPreviewAndroidMode();
   return {
     core_running: previewCoreRunning,
-    core_version: android ? "Weige Core 1.0.0 (Android)" : "Weige Core 1.0.0",
+    app_version: APP_VERSION,
+    core_version: android ? `Weige Core v${APP_VERSION} (Android)` : `Weige Core v${APP_VERSION} (Mihomo 1.19.35)`,
     system_proxy: android ? false : previewConfig.system_proxy,
     tun_mode: previewConfig.tun_mode,
     vpn_active: android ? previewCoreRunning && previewConfig.tun_mode : false,
@@ -387,6 +407,7 @@ export async function updateProfileMeta(params: {
   useProxy: boolean;
   allowInvalidCert: boolean;
   allowInsecureNodes?: boolean;
+  updateInterval?: number | null;
 }): Promise<ProfileItem[]> {
   if (isDevMock()) return [...previewProfiles];
   return invoke<ProfileItem[]>("update_profile_meta", {
@@ -398,6 +419,7 @@ export async function updateProfileMeta(params: {
     useProxy: params.useProxy,
     allowInvalidCert: params.allowInvalidCert,
     allowInsecureNodes: params.allowInsecureNodes ?? null,
+    updateInterval: params.updateInterval ?? null,
   });
 }
 
@@ -1037,4 +1059,107 @@ export async function apiPatchConfigs(
 ): Promise<void> {
   if (isDevMock()) return;
   await invoke("api_patch_configs", { patch });
+}
+
+export async function apiGetProxyProviders(): Promise<Record<string, ProxyProviderInfo>> {
+  if (isDevMock()) return {};
+  const res = await invoke<{ providers?: Record<string, ProxyProviderInfo> }>("api_get_proxy_providers");
+  return res.providers || {};
+}
+
+export async function apiUpdateProxyProvider(name: string): Promise<void> {
+  if (isDevMock()) return;
+  await invoke("api_update_proxy_provider", { name });
+}
+
+export async function apiHealthcheckProxyProvider(name: string): Promise<void> {
+  if (isDevMock()) return;
+  await invoke("api_healthcheck_proxy_provider", { name });
+}
+
+export async function apiGetRuleProviders(): Promise<Record<string, RuleProviderInfo>> {
+  if (isDevMock()) return {};
+  const res = await invoke<{ providers?: Record<string, RuleProviderInfo> }>("api_get_rule_providers");
+  return res.providers || {};
+}
+
+export async function apiUpdateRuleProvider(name: string): Promise<void> {
+  if (isDevMock()) return;
+  await invoke("api_update_rule_provider", { name });
+}
+
+export async function readGlobalMergeYaml(): Promise<string> {
+  if (isDevMock()) return "# 全局 Merge 覆写示例\n# prepend-rules:\n#   - DOMAIN-SUFFIX,example.com,DIRECT\n";
+  return invoke<string>("read_global_merge_yaml");
+}
+
+export async function saveGlobalMergeYaml(content: string): Promise<RuntimeStatus> {
+  if (isDevMock()) return buildPreviewStatus();
+  return invoke<RuntimeStatus>("save_global_merge_yaml", { content });
+}
+
+export async function exportBackupJson(): Promise<string> {
+  if (isDevMock()) return JSON.stringify({ version: 1, config: previewConfig }, null, 2);
+  return invoke<string>("export_backup_json");
+}
+
+export async function importBackupJson(json: string): Promise<AppStatePayload> {
+  if (isDevMock()) return getAppState();
+  return invoke<AppStatePayload>("import_backup_json", { json });
+}
+
+export async function webdavTestConnection(
+  webdav: WebDavConfig,
+  useProxy = false
+): Promise<string> {
+  if (isDevMock()) return "预览模式：WebDAV 测试通过";
+  return invoke<string>("webdav_test_connection", { webdav, useProxy });
+}
+
+export async function webdavBackupNow(
+  webdav: WebDavConfig,
+  useProxy = false
+): Promise<string> {
+  if (isDevMock()) return "weige-verge-backup-preview.json";
+  return invoke<string>("webdav_backup_now", { webdav, useProxy });
+}
+
+export async function webdavListBackups(
+  webdav: WebDavConfig,
+  useProxy = false
+): Promise<WebDavBackupEntry[]> {
+  if (isDevMock()) return [];
+  return invoke<WebDavBackupEntry[]>("webdav_list_backups", { webdav, useProxy });
+}
+
+export async function webdavRestoreBackup(
+  webdav: WebDavConfig,
+  fileName: string,
+  useProxy = false
+): Promise<AppStatePayload> {
+  if (isDevMock()) return getAppState();
+  return invoke<AppStatePayload>("webdav_restore_backup", {
+    webdav,
+    fileName,
+    useProxy,
+  });
+}
+
+export async function listUwpApps(): Promise<UwpAppInfo[]> {
+  if (isDevMock()) {
+    return [
+      {
+        sid: "S-1-15-2-demo-1",
+        name: "Microsoft.WindowsStore_8wekyb3d8bbwe",
+        display_name: "Microsoft Store",
+        exempted: true,
+      },
+    ];
+  }
+  return invoke<UwpAppInfo[]>("list_uwp_apps");
+}
+
+export async function setUwpLoopbackExempt(sids: string[], enable: boolean): Promise<number> {
+  if (isDevMock()) return sids.length;
+  return invoke<number>("set_uwp_loopback_exempt", { sids, enable });
 }

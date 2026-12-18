@@ -22,6 +22,7 @@ import {
   getTroubleshootReport,
   runNetworkDiagnostics,
 } from "../services/tauri";
+import { APP_VERSION } from "../version";
 import { NodeSelectWithSpeed, type NodeSpeedOption } from "../components/NodeSelectWithSpeed";
 import { TroubleshootCard } from "../components/TroubleshootCard";
 import { formatBytes } from "../utils/format";
@@ -1093,6 +1094,10 @@ export const HomePage: React.FC<HomePageProps> = ({
                 <div className="row-between">
                   <span style={{ color: "var(--text-secondary)" }}>{t.home.platform}</span>
                   <span className="badge badge-accent">{status.platform.toUpperCase()}</span>
+                </div>
+                <div className="row-between">
+                  <span style={{ color: "var(--text-secondary)" }}>{t.settings.appVersion}</span>
+                  <span className="badge badge-accent">v{status.app_version || APP_VERSION}</span>
                 </div>
                 <div className="row-between">
                   <span style={{ color: "var(--text-secondary)" }}>{t.settings.coreVersion}</span>

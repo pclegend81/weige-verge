@@ -1,5 +1,6 @@
 mod ai_route;
 mod api_client;
+mod backup;
 mod core_manager;
 mod diagnostics;
 mod elevation;
@@ -15,7 +16,7 @@ use models::{
     AiNodeCandidate, AppConfig, CoreLogLine, CustomRuleItem, DiagnosticsReport,
     EnvironmentSnapshot, NetworkAdapterInfo, ProfileItem, ProxyChainItem, QxImportReport,
     RegionSyncResult, RouterConfig, RouterStatus, RuntimeStatus, ShareNodeInfo,
-    TroubleshootReport, TunPreflight,
+    TroubleshootReport, TunPreflight, UwpAppInfo, WebDavBackupEntry, WebDavConfig,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -26,9 +27,165 @@ use tauri::{Manager, State};
 
 #[cfg(desktop)]
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter,
 };
+
+#[cfg(desktop)]
+struct TrayMenuHandles {
+    mode_rule: CheckMenuItem<tauri::Wry>,
+    mode_global: CheckMenuItem<tauri::Wry>,
+    mode_direct: CheckMenuItem<tauri::Wry>,
+    sys_proxy: CheckMenuItem<tauri::Wry>,
+    tun_mode: CheckMenuItem<tauri::Wry>,
+    node_submenu: Submenu<tauri::Wry>,
+    node_candidates: std::sync::Mutex<Vec<String>>,
+}
+
+#[cfg(desktop)]
+fn sync_tray_menu(app: &tauri::AppHandle, state: &AppState) {
+    if let Some(handles) = app.try_state::<TrayMenuHandles>() {
+        let cfg = lock_unpoisoned(&state.config).clone();
+        let status = state.get_status();
+        let _ = handles.mode_rule.set_checked(cfg.mode == "rule");
+        let _ = handles.mode_global.set_checked(cfg.mode == "global");
+        let _ = handles.mode_direct.set_checked(cfg.mode == "direct");
+        let _ = handles.sys_proxy.set_checked(status.system_proxy);
+        let _ = handles.tun_mode.set_checked(cfg.tun_mode);
+
+        let candidates: Vec<String> = profile::list_ai_candidates_for_config(&state.data_dir, &cfg)
+            .into_iter()
+            .filter(|c| !ai_route::is_info_node(&c.name))
+            .take(15)
+            .map(|c| c.name)
+            .collect();
+        *lock_unpoisoned(&handles.node_candidates) = candidates.clone();
+
+        while let Ok(Some(_)) = handles.node_submenu.remove_at(0) {}
+        let current_ai = cfg.ai_node.as_deref().map(str::trim).unwrap_or("");
+        let is_auto = current_ai.is_empty()
+            || current_ai == ai_route::AI_AUTO_GROUP_NAME
+            || current_ai == "Weige AI 自动优选";
+        if let Ok(auto_item) = CheckMenuItem::with_id(
+            app,
+            "ai_node_auto",
+            "Weige AI 自动优选",
+            true,
+            is_auto,
+            None::<&str>,
+        ) {
+            let _ = handles.node_submenu.append(&auto_item);
+        }
+        if !candidates.is_empty() {
+            if let Ok(sep) = PredefinedMenuItem::separator(app) {
+                let _ = handles.node_submenu.append(&sep);
+            }
+            for (idx, name) in candidates.iter().enumerate() {
+                if let Ok(item) = CheckMenuItem::with_id(
+                    app,
+                    format!("ai_node_item:{}", idx),
+                    name,
+                    true,
+                    !is_auto && current_ai == name,
+                    None::<&str>,
+                ) {
+                    let _ = handles.node_submenu.append(&item);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(desktop))]
+fn sync_tray_menu(_app: &tauri::AppHandle, _state: &AppState) {}
+
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
+    if let Some(win_cfg) = app.config().app.windows.first() {
+        if let Ok(w) = tauri::WebviewWindowBuilder::from_config(app, win_cfg).and_then(|b| b.build())
+        {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn switch_mode_from_tray(app: tauri::AppHandle, state: Arc<AppState>, target_mode: &'static str) {
+    tauri::async_runtime::spawn(async move {
+        let changed = state.mutate_config(|cfg| {
+            cfg.mode = target_mode.to_string();
+            Ok(())
+        });
+        if let Err(e) = changed {
+            let _ = app.emit("weige-tray-notice", format!("切换模式失败: {}", e));
+            sync_tray_menu(&app, &state);
+            return;
+        }
+        if state.get_status().core_running {
+            let (ctl, secret) = {
+                let c = lock_unpoisoned(&state.config);
+                (c.external_controller.clone(), c.secret.clone())
+            };
+            let _ = api_client::core_request(
+                &ctl,
+                &secret,
+                Method::PATCH,
+                "/configs",
+                Some(serde_json::json!({ "mode": target_mode })),
+                5,
+            )
+            .await;
+            if target_mode == "global" {
+                sync_runtime_selectors_to_ai(&state).await;
+            }
+        }
+        sync_tray_menu(&app, &state);
+        let _ = app.emit("weige-state-changed", ());
+    });
+}
+
+#[cfg(desktop)]
+fn switch_ai_node_from_tray(app: tauri::AppHandle, state: Arc<AppState>, node: Option<String>) {
+    tauri::async_runtime::spawn(async move {
+        let clean_node = node
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != ai_route::AI_AUTO_GROUP_NAME && s != "Weige AI 自动优选");
+        let saved = state.mutate_config(|cfg| {
+            cfg.ai_node = clean_node.clone();
+            Ok(())
+        });
+        let Ok(cfg) = saved else {
+            sync_tray_menu(&app, &state);
+            return;
+        };
+        let target = cfg
+            .ai_node
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ai_route::AI_AUTO_GROUP_NAME)
+            .to_string();
+        if state.get_status().core_running && !hot_switch_ai_node(&state, &target).await {
+            if let Ok(st) = start_core_async(&state, false).await {
+                if st.core_running {
+                    sync_runtime_selectors_to_ai(&state).await;
+                }
+            }
+        }
+        if cfg.auto_match_node_region && ai_route::detect_region(&target).is_some() {
+            let _ = resolve_and_sync_node_region(&state, Some(ai_route::AI_GROUP_NAME), &target).await;
+        }
+        sync_tray_menu(&app, &state);
+        let _ = app.emit("weige-state-changed", ());
+    });
+}
 
 #[derive(Debug, Serialize)]
 pub struct AppStatePayload {
@@ -76,6 +233,11 @@ fn get_runtime_status(state: State<'_, Arc<AppState>>) -> RuntimeStatus {
 fn mask_config_for_frontend(cfg: &AppConfig) -> AppConfig {
     let mut masked = cfg.clone();
     masked.secret = if cfg.secret.trim().is_empty() {
+        String::new()
+    } else {
+        "__SAVED__".to_string()
+    };
+    masked.webdav.password = if cfg.webdav.password.trim().is_empty() {
         String::new()
     } else {
         "__SAVED__".to_string()
@@ -222,6 +384,7 @@ fn validate_and_sanitize_app_config(cfg: &mut AppConfig) -> Result<(), String> {
 
 #[tauri::command]
 async fn update_app_config(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     mut config: AppConfig,
 ) -> Result<RuntimeStatus, String> {
@@ -236,6 +399,12 @@ async fn update_app_config(
         } else {
             config.secret = submitted_secret;
         }
+        let submitted_wd_pw = config.webdav.password.trim().to_string();
+        if submitted_wd_pw == "__SAVED__" {
+            config.webdav.password = prev.webdav.password.clone();
+        }
+        config.webdav.url = config.webdav.url.trim().to_string();
+        config.webdav.username = config.webdav.username.trim().to_string();
         validate_and_sanitize_app_config(&mut config)?;
         // 路由器、订阅选择与代理开关由专用命令管理，防止设置页旧草稿覆盖托盘或后台状态
         config.router = prev.router.clone();
@@ -263,6 +432,13 @@ async fn update_app_config(
         && config.ai_route_enabled
         && prev.ai_node != config.ai_node;
 
+    if prev.mixed_port != config.mixed_port && config.system_proxy {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let _ = sysproxy::set_system_proxy(true, "127.0.0.1", config.mixed_port);
+        }
+    }
+
     let prev_share_enabled = prev.share_node.enabled;
     let prev_share_port = prev.share_node.port;
     let share_fw_changed = prev_share_enabled != config.share_node.enabled
@@ -288,6 +464,7 @@ async fn update_app_config(
         || prev.overseas_proxy_dns != config.overseas_proxy_dns
         || prev.ad_block_enabled != config.ad_block_enabled
         || prev.share_node != config.share_node
+        || prev.global_override != config.global_override
         || (!only_ai_node_changed && prev.ai_node != config.ai_node);
 
     if state.get_status().core_running {
@@ -297,6 +474,7 @@ async fn update_app_config(
             if st.core_running {
                 sync_runtime_selectors_to_ai(&state).await;
             }
+            sync_tray_menu(&app, &state);
             return Ok(st);
         }
         if only_ai_node_changed {
@@ -311,13 +489,16 @@ async fn update_app_config(
                 if st.core_running {
                     sync_runtime_selectors_to_ai(&state).await;
                 }
+                sync_tray_menu(&app, &state);
                 return Ok(st);
             }
         } else if prev.mode != config.mode {
             sync_runtime_selectors_to_ai(&state).await;
         }
     }
-    Ok(state.get_status())
+    let st = state.get_status();
+    sync_tray_menu(&app, &state);
+    Ok(st)
 }
 
 #[tauri::command]
@@ -405,24 +586,28 @@ fn request_ignore_battery_optimization(state: State<'_, Arc<AppState>>) -> Resul
 
 #[tauri::command]
 async fn toggle_system_proxy(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     enable: bool,
 ) -> Result<RuntimeStatus, String> {
     let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
+    let status = tokio::task::spawn_blocking(move || {
         st.mutate_config(|cfg| {
             sysproxy::set_system_proxy(enable, "127.0.0.1", cfg.mixed_port)?;
             cfg.system_proxy = enable;
             Ok(())
         })?;
-        Ok(st.get_status())
+        Ok::<RuntimeStatus, String>(st.get_status())
     })
     .await
-    .map_err(|e| format!("切换系统代理失败: {}", e))?
+    .map_err(|e| format!("切换系统代理失败: {}", e))??;
+    sync_tray_menu(&app, &state);
+    Ok(status)
 }
 
 #[tauri::command]
 async fn toggle_tun_mode(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     enable: bool,
 ) -> Result<RuntimeStatus, String> {
@@ -432,6 +617,7 @@ async fn toggle_tun_mode(
         } else {
             "NEED_ADMIN:Windows 开启虚拟网卡 (TUN) 需要管理员权限，请点击「以管理员身份重启并开启」。"
         };
+        sync_tray_menu(&app, &state);
         return Err(msg.to_string());
     }
     state.mutate_config(|cfg| {
@@ -459,6 +645,7 @@ async fn toggle_tun_mode(
     if status.core_running {
         sync_runtime_selectors_to_ai(&state).await;
     }
+    sync_tray_menu(&app, &state);
     Ok(status)
 }
 
@@ -845,6 +1032,7 @@ async fn sync_runtime_selectors_to_ai(state: &Arc<AppState>) {
 
 #[tauri::command]
 async fn set_ai_routing(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
     ai_node: Option<String>,
@@ -900,6 +1088,7 @@ async fn set_ai_routing(
         }
     }
 
+    sync_tray_menu(&app, &state);
     let profiles = profile::load_profiles(&state.data_dir);
     let chains = profile::load_chains(&state.data_dir);
     let custom_rules = profile::load_custom_rules(&state.data_dir);
@@ -913,36 +1102,49 @@ async fn set_ai_routing(
 }
 
 #[tauri::command]
-async fn start_core(state: State<'_, Arc<AppState>>) -> Result<RuntimeStatus, String> {
+async fn start_core(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RuntimeStatus, String> {
     let status = start_core_async(&state, false).await?;
     if status.core_running {
         sync_runtime_selectors_to_ai(&state).await;
     }
+    sync_tray_menu(&app, &state);
     Ok(status)
 }
 
 #[tauri::command]
-async fn stop_core(state: State<'_, Arc<AppState>>) -> Result<RuntimeStatus, String> {
+async fn stop_core(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RuntimeStatus, String> {
     let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || {
+    let status = tokio::task::spawn_blocking(move || {
         let status = st.stop_core()?;
         let auto_restore = lock_unpoisoned(&st.config).auto_restore_env;
         if auto_restore {
             let _ = diagnostics::restore_temp_env(&st.data_dir);
         }
-        Ok(status)
+        Ok::<RuntimeStatus, String>(status)
     })
     .await
-    .map_err(|e| format!("停止内核失败: {}", e))?
+    .map_err(|e| format!("停止内核失败: {}", e))??;
+    sync_tray_menu(&app, &state);
+    Ok(status)
 }
 
 #[tauri::command]
-async fn restart_core(state: State<'_, Arc<AppState>>) -> Result<RuntimeStatus, String> {
+async fn restart_core(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<RuntimeStatus, String> {
     // 显式点击重启内核时强制刷新多入口探测缓存
     let status = start_core_async(&state, true).await?;
     if status.core_running {
         sync_runtime_selectors_to_ai(&state).await;
     }
+    sync_tray_menu(&app, &state);
     Ok(status)
 }
 
@@ -1127,11 +1329,7 @@ fn import_profile_local(
     Ok(items)
 }
 
-#[tauri::command]
-async fn update_profile(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Vec<ProfileItem>, String> {
+async fn update_profile_inner(state: &Arc<AppState>, id: &str) -> Result<Vec<ProfileItem>, String> {
     let (stored_url, target_file, ua, t_secs, use_proxy, insecure_tls, allow_insecure_nodes, allow_local) = {
         let _io_guard = lock_unpoisoned(&state.profile_io_lock);
         let items = profile::load_profiles(&state.data_dir);
@@ -1143,7 +1341,6 @@ async fn update_profile(
             .url
             .clone()
             .ok_or_else(|| "该配置不是远程订阅".to_string())?;
-        // 预先校验文件名合法性
         let _ = profile::safe_profile_path(&state.data_dir, &item.file)?;
         (
             u,
@@ -1184,7 +1381,6 @@ async fn update_profile(
 
     let (content, extra) = profile::fetch_subscription_with_options(&url, opts).await?;
 
-    // 拉取完成后在互斥锁内重新读取最新列表，杜绝跨 await 覆盖其他并发导入/删除操作
     let items = {
         let _io_guard = lock_unpoisoned(&state.profile_io_lock);
         let mut latest = profile::load_profiles(&state.data_dir);
@@ -1205,19 +1401,30 @@ async fn update_profile(
     };
 
     let cfg = lock_unpoisoned(&state.config).clone();
-    let affects_active = cfg.current_profile_id.as_deref() == Some(&id)
-        || cfg.merged_profile_ids.iter().any(|m| m == &id);
+    let affects_active = cfg.current_profile_id.as_deref() == Some(id)
+        || cfg.merged_profile_ids.iter().any(|m| m == id);
     let should_restart = state.get_status().core_running
         || state.desired_running.load(std::sync::atomic::Ordering::SeqCst)
         || (!cfg!(target_os = "android") && lock_unpoisoned(&state.last_error).is_some());
     if affects_active && should_restart {
-        if let Ok(st) = start_core_async(&state, true).await {
+        if let Ok(st) = start_core_async(state, true).await {
             if st.core_running {
-                sync_runtime_selectors_to_ai(&state).await;
+                sync_runtime_selectors_to_ai(state).await;
             }
         }
     }
 
+    Ok(items)
+}
+
+#[tauri::command]
+async fn update_profile(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<ProfileItem>, String> {
+    let items = update_profile_inner(state.inner(), &id).await?;
+    sync_tray_menu(&app, &state);
     Ok(items)
 }
 
@@ -1233,6 +1440,7 @@ fn update_profile_meta(
     use_proxy: bool,
     allow_invalid_cert: bool,
     allow_insecure_nodes: Option<bool>,
+    update_interval: Option<u64>,
 ) -> Result<Vec<ProfileItem>, String> {
     let _io_guard = lock_unpoisoned(&state.profile_io_lock);
     let mut items = profile::load_profiles(&state.data_dir);
@@ -1251,6 +1459,13 @@ fn update_profile_meta(
                 _ => trimmed,
             };
             item.url = Some(resolved);
+        }
+        if let Some(iv) = update_interval {
+            item.update_interval = if iv == 0 {
+                None
+            } else {
+                Some(iv.clamp(300, 30 * 86400))
+            };
         }
     }
     item.user_agent = user_agent.filter(|s| !s.trim().is_empty());
@@ -1280,6 +1495,7 @@ fn prune_stale_ai_node(data_dir: &std::path::Path, cfg: &mut AppConfig) {
 
 #[tauri::command]
 async fn select_profile(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<AppStatePayload, String> {
@@ -1314,6 +1530,7 @@ async fn select_profile(
         state.get_status()
     };
 
+    sync_tray_menu(&app, &state);
     let chains = profile::load_chains(&state.data_dir);
     let custom_rules = profile::load_custom_rules(&state.data_dir);
     Ok(AppStatePayload {
@@ -1327,6 +1544,7 @@ async fn select_profile(
 
 #[tauri::command]
 async fn set_merged_profiles(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     profile_ids: Vec<String>,
 ) -> Result<AppStatePayload, String> {
@@ -1368,6 +1586,7 @@ async fn set_merged_profiles(
     } else {
         state.get_status()
     };
+    sync_tray_menu(&app, &state);
     let chains = profile::load_chains(&state.data_dir);
     let custom_rules = profile::load_custom_rules(&state.data_dir);
     Ok(AppStatePayload {
@@ -2265,6 +2484,7 @@ async fn api_close_all_connections(state: State<'_, Arc<AppState>>) -> Result<Va
 
 #[tauri::command]
 async fn api_patch_configs(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     patch: Value,
 ) -> Result<Value, String> {
@@ -2283,7 +2503,204 @@ async fn api_patch_configs(
     }
     let safe_patch = serde_json::json!({ "mode": mode });
     let (ctl, secret) = ctl_info(&state);
-    api_client::core_request(&ctl, &secret, Method::PATCH, "/configs", Some(safe_patch), 5).await
+    let res = api_client::core_request(&ctl, &secret, Method::PATCH, "/configs", Some(safe_patch), 5).await?;
+    let _ = state.mutate_config(|cfg| {
+        cfg.mode = mode.to_string();
+        Ok(())
+    });
+    sync_tray_menu(&app, &state);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn api_get_proxy_providers(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    let (ctl, secret) = ctl_info(&state);
+    api_client::core_request(&ctl, &secret, Method::GET, "/providers/proxies", None, 5).await
+}
+
+#[tauri::command]
+async fn api_update_proxy_provider(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<Value, String> {
+    let (ctl, secret) = ctl_info(&state);
+    let path = format!("/providers/proxies/{}", url_encode(&name));
+    api_client::core_request(&ctl, &secret, Method::PUT, &path, None, 30).await
+}
+
+#[tauri::command]
+async fn api_healthcheck_proxy_provider(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<Value, String> {
+    let (ctl, secret) = ctl_info(&state);
+    let path = format!("/providers/proxies/{}/healthcheck", url_encode(&name));
+    api_client::core_request(&ctl, &secret, Method::GET, &path, None, 20).await
+}
+
+#[tauri::command]
+async fn api_get_rule_providers(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+    let (ctl, secret) = ctl_info(&state);
+    api_client::core_request(&ctl, &secret, Method::GET, "/providers/rules", None, 5).await
+}
+
+#[tauri::command]
+async fn api_update_rule_provider(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+) -> Result<Value, String> {
+    let (ctl, secret) = ctl_info(&state);
+    let path = format!("/providers/rules/{}", url_encode(&name));
+    api_client::core_request(&ctl, &secret, Method::PUT, &path, None, 30).await
+}
+
+#[tauri::command]
+fn read_global_merge_yaml(state: State<'_, Arc<AppState>>) -> String {
+    profile::load_global_merge_yaml(&state.data_dir)
+}
+
+#[tauri::command]
+async fn save_global_merge_yaml(
+    state: State<'_, Arc<AppState>>,
+    content: String,
+) -> Result<RuntimeStatus, String> {
+    profile::save_global_merge_yaml(&state.data_dir, &content)?;
+    let merge_enabled = lock_unpoisoned(&state.config).global_override.merge_yaml_enabled;
+    if merge_enabled && state.get_status().core_running {
+        let st = start_core_async(&state, false).await?;
+        if st.core_running {
+            sync_runtime_selectors_to_ai(&state).await;
+        }
+        return Ok(st);
+    }
+    Ok(state.get_status())
+}
+
+fn resolve_webdav_cfg(state: &AppState, mut webdav: WebDavConfig) -> WebDavConfig {
+    let saved_pw = lock_unpoisoned(&state.config).webdav.password.clone();
+    webdav.url = webdav.url.trim().to_string();
+    webdav.username = webdav.username.trim().to_string();
+    if webdav.password.trim() == "__SAVED__" {
+        webdav.password = saved_pw;
+    }
+    webdav
+}
+
+#[tauri::command]
+fn export_backup_json(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let _io_guard = lock_unpoisoned(&state.profile_io_lock);
+    let cfg = lock_unpoisoned(&state.config).clone();
+    backup::export_backup_json(&state.data_dir, &cfg)
+}
+
+#[tauri::command]
+async fn import_backup_json(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    json: String,
+) -> Result<AppStatePayload, String> {
+    let next_cfg = {
+        let _tx = lock_unpoisoned(&state.config_tx_lock);
+        let _io_guard = lock_unpoisoned(&state.profile_io_lock);
+        let cur = lock_unpoisoned(&state.config).clone();
+        let next = backup::apply_backup_json(&state.data_dir, &cur, &json)?;
+        *lock_unpoisoned(&state.config) = next.clone();
+        next
+    };
+
+    if state.get_status().core_running {
+        if let Ok(st) = start_core_async(&state, true).await {
+            if st.core_running {
+                sync_runtime_selectors_to_ai(&state).await;
+            }
+        }
+    }
+    sync_tray_menu(&app, &state);
+    Ok(AppStatePayload {
+        config: mask_config_for_frontend(&next_cfg),
+        profiles: profile::load_profiles(&state.data_dir),
+        chains: profile::load_chains(&state.data_dir),
+        custom_rules: profile::load_custom_rules(&state.data_dir),
+        status: state.get_status(),
+    })
+}
+
+#[tauri::command]
+async fn webdav_test_connection(
+    state: State<'_, Arc<AppState>>,
+    webdav: WebDavConfig,
+    use_proxy: Option<bool>,
+) -> Result<String, String> {
+    let cfg_resolved = resolve_webdav_cfg(&state, webdav);
+    let proxy_port = if use_proxy.unwrap_or(false) && state.get_status().core_running {
+        Some(lock_unpoisoned(&state.config).mixed_port)
+    } else {
+        None
+    };
+    backup::webdav_test(&cfg_resolved, proxy_port).await
+}
+
+#[tauri::command]
+async fn webdav_backup_now(
+    state: State<'_, Arc<AppState>>,
+    webdav: WebDavConfig,
+    use_proxy: Option<bool>,
+) -> Result<String, String> {
+    let cfg_resolved = resolve_webdav_cfg(&state, webdav);
+    let cur_cfg = lock_unpoisoned(&state.config).clone();
+    let proxy_port = if use_proxy.unwrap_or(false) && state.get_status().core_running {
+        Some(cur_cfg.mixed_port)
+    } else {
+        None
+    };
+    backup::webdav_upload_backup(&state.data_dir, &cur_cfg, &cfg_resolved, proxy_port).await
+}
+
+#[tauri::command]
+async fn webdav_list_backups(
+    state: State<'_, Arc<AppState>>,
+    webdav: WebDavConfig,
+    use_proxy: Option<bool>,
+) -> Result<Vec<WebDavBackupEntry>, String> {
+    let cfg_resolved = resolve_webdav_cfg(&state, webdav);
+    let proxy_port = if use_proxy.unwrap_or(false) && state.get_status().core_running {
+        Some(lock_unpoisoned(&state.config).mixed_port)
+    } else {
+        None
+    };
+    backup::webdav_list_backups(&cfg_resolved, proxy_port).await
+}
+
+#[tauri::command]
+async fn webdav_restore_backup(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    webdav: WebDavConfig,
+    file_name: String,
+    use_proxy: Option<bool>,
+) -> Result<AppStatePayload, String> {
+    let cfg_resolved = resolve_webdav_cfg(&state, webdav);
+    let proxy_port = if use_proxy.unwrap_or(false) && state.get_status().core_running {
+        Some(lock_unpoisoned(&state.config).mixed_port)
+    } else {
+        None
+    };
+    let json = backup::webdav_download_backup(&cfg_resolved, &file_name, proxy_port).await?;
+    import_backup_json(app, state, json).await
+}
+
+#[tauri::command]
+async fn list_uwp_apps() -> Result<Vec<UwpAppInfo>, String> {
+    tokio::task::spawn_blocking(elevation::list_uwp_apps)
+        .await
+        .map_err(|e| format!("枚举 UWP 应用异常: {}", e))?
+}
+
+#[tauri::command]
+async fn set_uwp_loopback_exempt(sids: Vec<String>, enable: bool) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || elevation::set_uwp_loopback_exempt(&sids, enable))
+        .await
+        .map_err(|e| format!("设置 UWP 豁免异常: {}", e))?
 }
 
 fn url_encode(input: &str) -> String {
@@ -2416,7 +2833,42 @@ pub fn run() {
             }
             AppState::start_watchdog(Arc::clone(&app_state));
 
-            // Windows 已处于管理员权限时，自动注册/刷新免 UAC 最高权限计划任务，并将已开启的开机自启升级为最高权限自启
+            // 后台周期检查已配置 update_interval 的远程订阅并在到期时自动静默更新
+            {
+                let st_auto = Arc::clone(&app_state);
+                let app_auto = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        let now = profile::now_unix();
+                        let due_ids: Vec<String> = {
+                            let _io_guard = lock_unpoisoned(&st_auto.profile_io_lock);
+                            profile::load_profiles(&st_auto.data_dir)
+                                .into_iter()
+                                .filter(|p| p.profile_type == "remote" && p.url.is_some())
+                                .filter(|p| {
+                                    p.update_interval
+                                        .is_some_and(|iv| iv > 0 && now - p.updated >= iv as i64)
+                                })
+                                .map(|p| p.id)
+                                .collect()
+                        };
+                        let mut updated_any = false;
+                        for pid in due_ids {
+                            if update_profile_inner(&st_auto, &pid).await.is_ok() {
+                                updated_any = true;
+                            }
+                        }
+                        if updated_any {
+                            sync_tray_menu(&app_auto, &st_auto);
+                            #[cfg(desktop)]
+                            let _ = app_auto.emit("weige-state-changed", ());
+                        }
+                    }
+                });
+            }
+
+            // Windows 已处于管理员权限时，自动注册/刷新免 UAC 最高权限计划任务，并将已开启的开机自启升级为最高权限自启（含新版路径同步）
             #[cfg(target_os = "windows")]
             if elevation::is_elevated() {
                 let want_auto_launch = cfg.auto_launch || sysproxy::is_auto_launch_enabled();
@@ -2424,16 +2876,51 @@ pub fn run() {
                     if let Err(e) = elevation::ensure_elevated_task_registered() {
                         eprintln!("[elevation][WARNING] 注册免弹窗提权计划任务失败: {}", e);
                     }
-                    if want_auto_launch && !elevation::is_elevated_auto_launch_task_enabled() {
+                    if want_auto_launch && !elevation::is_elevated_auto_launch_task_up_to_date() {
                         let _ = sysproxy::set_auto_launch(true);
                     }
                 });
             }
 
-            // Re-apply system proxy if user had it enabled before restart/auto-launch
+            // Re-apply system proxy if user had it enabled before restart/auto-launch,
+            // and keep a lightweight guard so external apps / Windows resets cannot silently turn it off.
             #[cfg(any(target_os = "windows", target_os = "macos"))]
-            if cfg.system_proxy {
-                let _ = sysproxy::set_system_proxy(true, "127.0.0.1", cfg.mixed_port);
+            {
+                if cfg.system_proxy {
+                    let _ = sysproxy::set_system_proxy(true, "127.0.0.1", cfg.mixed_port);
+                }
+                let st_guard = Arc::clone(&app_state);
+                let app_guard = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut logged_err = false;
+                    let interval_secs = if cfg!(target_os = "windows") { 5 } else { 20 };
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                        if st_guard.exit_cleaned.load(std::sync::atomic::Ordering::SeqCst)
+                            || st_guard.handover_exiting.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            break;
+                        }
+                        let st_inner = Arc::clone(&st_guard);
+                        match tokio::task::spawn_blocking(move || st_inner.ensure_system_proxy_guard()).await {
+                            Ok(Ok(true)) => {
+                                logged_err = false;
+                                sync_tray_menu(&app_guard, &st_guard);
+                                let _ = app_guard.emit("weige-state-changed", ());
+                            }
+                            Ok(Ok(false)) => {
+                                logged_err = false;
+                            }
+                            Ok(Err(e)) => {
+                                if !logged_err {
+                                    st_guard.push_log("warning", &format!("系统代理守卫恢复失败: {}", e));
+                                    logged_err = true;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                });
             }
 
             #[cfg(desktop)]
@@ -2445,12 +2932,85 @@ pub fn run() {
                     }
                 }
 
-                let show_i = MenuItem::with_id(app, "show", "显示 Weige Verge", true, None::<&str>)?;
+                let st_init = app_state.get_status();
+                let show_i = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
+                let sep1 = PredefinedMenuItem::separator(app)?;
+                let mode_rule = CheckMenuItem::with_id(
+                    app,
+                    "mode_rule",
+                    "规则模式（推荐）",
+                    true,
+                    cfg.mode == "rule",
+                    None::<&str>,
+                )?;
+                let mode_global = CheckMenuItem::with_id(
+                    app,
+                    "mode_global",
+                    "全局模式",
+                    true,
+                    cfg.mode == "global",
+                    None::<&str>,
+                )?;
+                let mode_direct = CheckMenuItem::with_id(
+                    app,
+                    "mode_direct",
+                    "直连模式",
+                    true,
+                    cfg.mode == "direct",
+                    None::<&str>,
+                )?;
+                let node_submenu =
+                    Submenu::with_items(app, "切换出口 / AI 节点", true, &[])?;
+                let sep2 = PredefinedMenuItem::separator(app)?;
+                let sys_proxy = CheckMenuItem::with_id(
+                    app,
+                    "toggle_sysproxy",
+                    "系统代理",
+                    true,
+                    st_init.system_proxy,
+                    None::<&str>,
+                )?;
+                let tun_mode = CheckMenuItem::with_id(
+                    app,
+                    "toggle_tun",
+                    "TUN 虚拟网卡",
+                    true,
+                    cfg.tun_mode,
+                    None::<&str>,
+                )?;
+                let sep3 = PredefinedMenuItem::separator(app)?;
                 let quit_i =
                     MenuItem::with_id(app, "quit", "退出并恢复环境", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+
+                app.manage(TrayMenuHandles {
+                    mode_rule: mode_rule.clone(),
+                    mode_global: mode_global.clone(),
+                    mode_direct: mode_direct.clone(),
+                    sys_proxy: sys_proxy.clone(),
+                    tun_mode: tun_mode.clone(),
+                    node_submenu: node_submenu.clone(),
+                    node_candidates: std::sync::Mutex::new(Vec::new()),
+                });
+                sync_tray_menu(app.handle(), &app_state);
+
+                let menu = Menu::with_items(
+                    app,
+                    &[
+                        &show_i,
+                        &sep1,
+                        &mode_rule,
+                        &mode_global,
+                        &mode_direct,
+                        &node_submenu,
+                        &sep2,
+                        &sys_proxy,
+                        &tun_mode,
+                        &sep3,
+                        &quit_i,
+                    ],
+                )?;
                 let mut tray_builder = TrayIconBuilder::new()
-                    .tooltip("Weige Verge (后台保活运行中)")
+                    .tooltip(concat!("Weige Verge v", "2026121801", " (后台保活运行中)"))
                     .menu(&menu);
                 if let Some(icon) = app.default_window_icon() {
                     tray_builder = tray_builder.icon(icon.clone());
@@ -2463,28 +3023,123 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(tray.app_handle());
                         }
                     })
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                                let _ = w.set_focus();
+                            show_main_window(app);
+                        }
+                        "mode_rule" => {
+                            let state = Arc::clone(&app.state::<Arc<AppState>>());
+                            switch_mode_from_tray(app.clone(), state, "rule");
+                        }
+                        "mode_global" => {
+                            let state = Arc::clone(&app.state::<Arc<AppState>>());
+                            switch_mode_from_tray(app.clone(), state, "global");
+                        }
+                        "mode_direct" => {
+                            let state = Arc::clone(&app.state::<Arc<AppState>>());
+                            switch_mode_from_tray(app.clone(), state, "direct");
+                        }
+                        "toggle_sysproxy" => {
+                            let app_h = app.clone();
+                            let state = Arc::clone(&app.state::<Arc<AppState>>());
+                            tauri::async_runtime::spawn(async move {
+                                let st_res = tokio::task::spawn_blocking(move || {
+                                    let next = !state.get_status().system_proxy;
+                                    state.mutate_config(|cfg| {
+                                        sysproxy::set_system_proxy(next, "127.0.0.1", cfg.mixed_port)?;
+                                        cfg.system_proxy = next;
+                                        Ok(())
+                                    })?;
+                                    Ok::<(Arc<AppState>, bool), String>((state, next))
+                                })
+                                .await;
+                                match st_res {
+                                    Ok(Ok((st, _))) => {
+                                        sync_tray_menu(&app_h, &st);
+                                        let _ = app_h.emit("weige-state-changed", ());
+                                    }
+                                    Ok(Err(e)) => {
+                                        let state = app_h.state::<Arc<AppState>>();
+                                        sync_tray_menu(&app_h, &state);
+                                        let _ = app_h.emit("weige-tray-notice", format!("切换系统代理失败: {}", e));
+                                    }
+                                    Err(e) => {
+                                        let _ = app_h.emit("weige-tray-notice", format!("切换系统代理异常: {}", e));
+                                    }
+                                }
+                            });
+                        }
+                        "toggle_tun" => {
+                            let app_h = app.clone();
+                            let state = Arc::clone(&app.state::<Arc<AppState>>());
+                            let next = !lock_unpoisoned(&state.config).tun_mode;
+                            if next
+                                && cfg!(any(target_os = "windows", target_os = "macos"))
+                                && !elevation::is_elevated()
+                            {
+                                sync_tray_menu(&app_h, &state);
+                                show_main_window(&app_h);
+                                let msg = if cfg!(target_os = "macos") {
+                                    "开启 TUN 需要先授权内核权限，请点击首页「授权并开启 TUN」。"
+                                } else {
+                                    "开启 TUN 需要管理员权限，请点击首页「以管理员重启并开启 TUN」。"
+                                };
+                                let _ = app_h.emit("weige-tray-notice", msg);
+                                return;
                             }
+                            tauri::async_runtime::spawn(async move {
+                                let res = state.mutate_config(|cfg| {
+                                    cfg.tun_mode = next;
+                                    if next && cfg.tun_stack.trim().is_empty() {
+                                        cfg.tun_stack = "mixed".to_string();
+                                    }
+                                    Ok(())
+                                });
+                                if let Err(e) = res {
+                                    sync_tray_menu(&app_h, &state);
+                                    let _ = app_h.emit("weige-tray-notice", format!("切换 TUN 失败: {}", e));
+                                    return;
+                                }
+                                match start_core_async(&state, false).await {
+                                    Ok(st) => {
+                                        if st.core_running {
+                                            sync_runtime_selectors_to_ai(&state).await;
+                                        }
+                                        sync_tray_menu(&app_h, &state);
+                                        let _ = app_h.emit("weige-state-changed", ());
+                                    }
+                                    Err(e) => {
+                                        sync_tray_menu(&app_h, &state);
+                                        let _ = app_h.emit("weige-tray-notice", format!("重启内核失败: {}", e));
+                                    }
+                                }
+                            });
+                        }
+                        "ai_node_auto" => {
+                            let state = Arc::clone(&app.state::<Arc<AppState>>());
+                            switch_ai_node_from_tray(app.clone(), state, None);
                         }
                         "quit" => {
                             let state = app.state::<Arc<AppState>>();
                             cleanup_on_exit(&state);
                             app.exit(0);
                         }
-                        _ => {}
+                        other => {
+                            if let Some(idx_str) = other.strip_prefix("ai_node_item:") {
+                                if let Ok(idx) = idx_str.parse::<usize>() {
+                                    let node_opt = app
+                                        .try_state::<TrayMenuHandles>()
+                                        .and_then(|h| lock_unpoisoned(&h.node_candidates).get(idx).cloned());
+                                    if let Some(node) = node_opt {
+                                        let state = Arc::clone(&app.state::<Arc<AppState>>());
+                                        switch_ai_node_from_tray(app.clone(), state, Some(node));
+                                    }
+                                }
+                            }
+                        }
                     })
                     .build(app)?;
             }
@@ -2494,9 +3149,15 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // Keep running in system tray so background proxy won't be killed on close
-                api.prevent_close();
-                let _ = window.hide();
+                let lightweight = window
+                    .try_state::<Arc<AppState>>()
+                    .is_some_and(|st| lock_unpoisoned(&st.config).lightweight_mode);
+                if lightweight {
+                    // 轻量模式下允许销毁主窗口释放 WebView 内存，ExitRequested(code=None) 会保活托盘与内核
+                } else {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
             #[cfg(not(desktop))]
             let _ = (window, event);
@@ -2530,6 +3191,8 @@ pub fn run() {
             delete_profile,
             read_profile_content,
             save_profile_content,
+            read_global_merge_yaml,
+            save_global_merge_yaml,
             import_qx_rules,
             list_active_profile_nodes,
             list_available_policies,
@@ -2558,11 +3221,24 @@ pub fn run() {
             stop_router,
             restore_router_adapter,
             release_dhcp_lease,
+            export_backup_json,
+            import_backup_json,
+            webdav_test_connection,
+            webdav_backup_now,
+            webdav_list_backups,
+            webdav_restore_backup,
+            list_uwp_apps,
+            set_uwp_loopback_exempt,
             api_get_proxies,
             api_select_proxy,
             api_test_proxy_delay,
             api_test_group_delay,
+            api_get_proxy_providers,
+            api_update_proxy_provider,
+            api_healthcheck_proxy_provider,
             api_get_rules,
+            api_get_rule_providers,
+            api_update_rule_provider,
             api_get_connections,
             api_close_connection,
             api_close_all_connections,
@@ -2572,6 +3248,9 @@ pub fn run() {
         Ok(app) => app.run(|app_handle, event| {
             #[cfg(desktop)]
             match &event {
+                tauri::RunEvent::ExitRequested { api, code: None, .. } => {
+                    api.prevent_exit();
+                }
                 tauri::RunEvent::Exit => {
                     if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                         cleanup_on_exit(&state);
@@ -2584,11 +3263,7 @@ pub fn run() {
                     has_visible_windows: false,
                     ..
                 } => {
-                    if let Some(w) = app_handle.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.unminimize();
-                        let _ = w.set_focus();
-                    }
+                    show_main_window(app_handle);
                 }
                 _ => {}
             }

@@ -14,6 +14,7 @@ import {
   requestIgnoreBatteryOptimization,
   setAutoLaunch,
 } from "../services/tauri";
+import { APP_VERSION } from "../version";
 import type { AppConfig, NavTab, RuntimeStatus } from "../types/weige";
 import type { translations } from "../i18n/translations";
 
@@ -465,6 +466,10 @@ export const AndroidSettingsPage: React.FC<AndroidSettingsPageProps> = ({
         {/* 6. About & Storage */}
         <div className="ac-section-label">关于 Weige Verge</div>
         <div className="ac-card" style={{ display: "flex", flexDirection: "column", gap: 10, fontSize: 13 }}>
+          <div className="row-between">
+            <span style={{ color: "var(--m3-text-sub)" }}>{t.settings.appVersion}</span>
+            <strong>v{status.app_version || APP_VERSION}</strong>
+          </div>
           <div className="row-between">
             <span style={{ color: "var(--m3-text-sub)" }}>内核版本</span>
             <strong>{status.core_version}</strong>

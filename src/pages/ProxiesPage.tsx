@@ -7,14 +7,18 @@ import {
   GitBranch,
   Layers,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
 } from "lucide-react";
 import {
   apiGetProxies,
+  apiGetProxyProviders,
+  apiHealthcheckProxyProvider,
   apiSelectProxy,
   apiTestGroupDelay,
   apiTestProxyDelay,
+  apiUpdateProxyProvider,
   createChain,
   deleteChain,
   listActiveProfileNodes,
@@ -28,6 +32,7 @@ import type {
   ProfileItem,
   ProxyChainItem,
   ProxyInfo,
+  ProxyProviderInfo,
 } from "../types/weige";
 import type { translations } from "../i18n/translations";
 
@@ -63,6 +68,8 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({
   notify,
 }) => {
   const [proxies, setProxies] = useState<Record<string, ProxyInfo>>({});
+  const [proxyProviders, setProxyProviders] = useState<ProxyProviderInfo[]>([]);
+  const [updatingProvider, setUpdatingProvider] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [regionFilter, setRegionFilter] = useState<string>("ALL");
   const [sortOrder, setSortOrder] = useState<"default" | "asc" | "desc">("default");
@@ -99,9 +106,16 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({
       return;
     }
     try {
-      const data = await apiGetProxies();
+      const [data, provMap] = await Promise.all([
+        apiGetProxies(),
+        apiGetProxyProviders().catch(() => ({})),
+      ]);
       if (seq !== loadSeqRef.current) return;
       setProxies(data);
+      const provList = Object.values(provMap).filter(
+        (p) => p.vehicleType && p.vehicleType !== "Compatible"
+      );
+      setProxyProviders(provList);
       setExpanded((prev) => {
         const next = { ...prev };
         Object.keys(data).forEach((k, idx) => {
@@ -425,6 +439,87 @@ export const ProxiesPage: React.FC<ProxiesPageProps> = ({
           </div>
         )}
       </div>
+
+      {/* Proxy Providers Card */}
+      {proxyProviders.length > 0 && (
+        <div className="card">
+          <div className="card-title">
+            <span className="row-gap">
+              <Layers size={16} />
+              外部代理集 (Proxy Providers)
+            </span>
+            <span className="badge">{proxyProviders.length} 个</span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {proxyProviders.map((pp) => (
+              <div
+                key={pp.name}
+                className="row-between"
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: 8,
+                  background: "var(--bg-input)",
+                  flexWrap: "wrap",
+                  gap: 8,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div className="row-gap">
+                    <strong style={{ fontSize: 13 }}>{pp.name}</strong>
+                    <span className="badge">{pp.vehicleType}</span>
+                    <span className="badge badge-accent">{pp.proxies?.length ?? 0} 节点</span>
+                  </div>
+                  {pp.updatedAt && (
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
+                      更新于 {new Date(pp.updatedAt).toLocaleString()}
+                    </div>
+                  )}
+                </div>
+                <div className="row-gap" style={{ gap: 6 }}>
+                  <button
+                    className="btn btn-sm"
+                    disabled={updatingProvider === pp.name}
+                    onClick={async () => {
+                      setUpdatingProvider(pp.name);
+                      try {
+                        await apiHealthcheckProxyProvider(pp.name);
+                        await loadProxies();
+                        notify(`已完成代理集 ${pp.name} 测速`);
+                      } catch (e) {
+                        notify(String(e));
+                      } finally {
+                        setUpdatingProvider(null);
+                      }
+                    }}
+                  >
+                    <Gauge size={13} />
+                    测速
+                  </button>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    disabled={updatingProvider === pp.name}
+                    onClick={async () => {
+                      setUpdatingProvider(pp.name);
+                      try {
+                        await apiUpdateProxyProvider(pp.name);
+                        await loadProxies();
+                        notify(`已更新代理集 ${pp.name}`);
+                      } catch (e) {
+                        notify(String(e));
+                      } finally {
+                        setUpdatingProvider(null);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={13} />
+                    更新
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {diagReport && (
         <div className="card">

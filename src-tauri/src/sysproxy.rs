@@ -42,9 +42,17 @@ mod imp {
                     .map(|d| d.as_secs())
                     .unwrap_or(0)
                     .to_string();
+                let sanitized_prev_srv = if prev_enable == 0
+                    && prev_pac.trim().is_empty()
+                    && super::is_loopback_proxy_server(&prev_srv)
+                {
+                    String::new()
+                } else {
+                    prev_srv.clone()
+                };
                 key.set_value(BACKUP_ENABLE_VAL, &prev_enable)
                     .map_err(|e| format!("备份 ProxyEnable 失败: {}", e))?;
-                key.set_value(BACKUP_SERVER_VAL, &prev_srv)
+                key.set_value(BACKUP_SERVER_VAL, &sanitized_prev_srv)
                     .map_err(|e| format!("备份 ProxyServer 失败: {}", e))?;
                 key.set_value(BACKUP_OVERRIDE_VAL, &prev_ov)
                     .map_err(|e| format!("备份 ProxyOverride 失败: {}", e))?;
@@ -613,6 +621,36 @@ pub use imp::get_system_proxy;
 pub use imp::is_auto_launch_enabled;
 pub use imp::{set_auto_launch, set_system_proxy};
 
+#[allow(dead_code)]
+pub fn proxy_server_matches_port(server: &str, port: u16) -> bool {
+    let port_str = port.to_string();
+    server.split([';', ',']).any(|part| {
+        let endpoint = part.split('=').next_back().unwrap_or(part).trim();
+        endpoint
+            .rsplit_once(':')
+            .is_some_and(|(_, p)| p.trim() == port_str)
+    })
+}
+
+#[allow(dead_code)]
+fn is_loopback_proxy_server(server: &str) -> bool {
+    let clean = server.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    clean.split([';', ',']).all(|part| {
+        let endpoint = part.split('=').next_back().unwrap_or(part).trim();
+        let host = endpoint
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(endpoint)
+            .trim_matches(|c| c == '[' || c == ']');
+        host.eq_ignore_ascii_case("127.0.0.1")
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "::1"
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,5 +699,21 @@ mod tests {
         let encoded = serde_json::to_string(&snap).unwrap();
         let decoded: MacServiceBackup = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn test_proxy_server_matches_port_and_loopback() {
+        assert!(proxy_server_matches_port("127.0.0.1:7897", 7897));
+        assert!(proxy_server_matches_port(
+            "http=127.0.0.1:7897;https=127.0.0.1:7897",
+            7897
+        ));
+        assert!(!proxy_server_matches_port("127.0.0.1:78970", 7897));
+        assert!(!proxy_server_matches_port("127.0.0.1:44046", 7897));
+
+        assert!(is_loopback_proxy_server("127.0.0.1:44046"));
+        assert!(is_loopback_proxy_server("http=localhost:7890"));
+        assert!(!is_loopback_proxy_server("proxy.corp.local:8080"));
+        assert!(!is_loopback_proxy_server(""));
     }
 }

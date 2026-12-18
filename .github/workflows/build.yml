@@ -77,7 +77,7 @@ jobs:
           ditto "$APP_PATH" "$DMG_STAGE/Weige Verge.app"
           ln -s /Applications "$DMG_STAGE/Applications"
           hdiutil create -volname "Weige Verge" -srcfolder "$DMG_STAGE" -ov -format UDZO \
-            "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/Weige-Verge-1.0.0-macos-arm64.dmg"
+            "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/Weige-Verge-2026121801-macos-arm64.dmg"
           rm -rf "$DMG_STAGE"
           ditto -c -k --keepParent "$APP_PATH" \
             "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Weige-Verge-macOS-arm64-app.zip"

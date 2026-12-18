@@ -3040,6 +3040,12 @@ pub fn build_runtime_config(data_dir: &Path, cfg: &AppConfig) -> Result<PathBuf,
 
     let custom_rules = load_custom_rules(data_dir);
     inject_custom_rules_into_doc(&mut doc, &custom_rules);
+    if cfg.global_override.merge_yaml_enabled {
+        let merge_raw = load_global_merge_yaml(data_dir);
+        if !merge_raw.trim().is_empty() {
+            apply_global_merge_doc(&mut doc, &merge_raw);
+        }
+    }
     optimize_runtime_performance(&mut doc);
 
     if let Value::Mapping(ref mut map) = doc {
@@ -3156,6 +3162,7 @@ pub fn build_runtime_config(data_dir: &Path, cfg: &AppConfig) -> Result<PathBuf,
         if cfg.overseas_proxy_dns {
             crate::ai_route::apply_overseas_proxy_dns(map, cfg.ipv6);
         }
+        apply_global_override_after_dns(map, cfg);
 
         // 软路由启用时开放内核 DNS 监听（优先绑定 LAN 网关 IP:53，网线未插时回退 0.0.0.0:53 并由防火墙按网卡隔离）
         if router_active_cfg {
@@ -3259,6 +3266,152 @@ pub fn build_runtime_config(data_dir: &Path, cfg: &AppConfig) -> Result<PathBuf,
         let _ = fs::remove_file(tsnet_status_path(data_dir));
     }
     Ok(out_path)
+}
+
+pub fn global_merge_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("global-merge.yaml")
+}
+
+pub fn load_global_merge_yaml(data_dir: &Path) -> String {
+    fs::read_to_string(global_merge_path(data_dir)).unwrap_or_default()
+}
+
+pub fn save_global_merge_yaml(data_dir: &Path, content: &str) -> Result<(), String> {
+    if content.len() > 1024 * 1024 {
+        return Err("全局 Merge 覆写文件大小不能超过 1 MiB".to_string());
+    }
+    if !content.trim().is_empty() {
+        let doc: Value = serde_yaml::from_str(content)
+            .map_err(|e| format!("全局 Merge YAML 语法错误: {}", e))?;
+        if !doc.is_mapping() {
+            return Err("全局 Merge YAML 顶层必须是键值对映射 (Mapping)".to_string());
+        }
+    }
+    atomic_write(&global_merge_path(data_dir), content)
+        .map_err(|e| format!("保存全局 Merge 配置失败: {}", e))
+}
+
+fn merge_yaml_mapping(dst: &mut Mapping, src: &Mapping) {
+    for (k, v) in src {
+        if let Some(src_sub) = v.as_mapping() {
+            if let Some(Value::Mapping(ref mut dst_sub)) = dst.get_mut(k) {
+                merge_yaml_mapping(dst_sub, src_sub);
+                continue;
+            }
+        }
+        dst.insert(k.clone(), v.clone());
+    }
+}
+
+fn prepend_or_append_seq(map: &mut Mapping, key: &str, items: &[Value], prepend: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let k = Value::String(key.to_string());
+    let mut existing = map
+        .get(&k)
+        .and_then(|v| v.as_sequence())
+        .cloned()
+        .unwrap_or_default();
+    if prepend {
+        let mut combined = items.to_vec();
+        combined.extend(existing);
+        existing = combined;
+    } else {
+        existing.extend(items.iter().cloned());
+    }
+    map.insert(k, Value::Sequence(existing));
+}
+
+pub fn apply_global_merge_doc(doc: &mut Value, merge_yaml: &str) {
+    let Ok(Value::Mapping(merge_map)) = serde_yaml::from_str::<Value>(merge_yaml) else {
+        return;
+    };
+    let Value::Mapping(ref mut dst_map) = doc else {
+        return;
+    };
+
+    for (src_key, target_key, prepend) in [
+        ("prepend-proxies", "proxies", true),
+        ("append-proxies", "proxies", false),
+        ("prepend-proxy-groups", "proxy-groups", true),
+        ("append-proxy-groups", "proxy-groups", false),
+        ("prepend-rules", "rules", true),
+        ("append-rules", "rules", false),
+    ] {
+        if let Some(seq) = merge_map.get(Value::String(src_key.to_string())).and_then(|v| v.as_sequence()) {
+            prepend_or_append_seq(dst_map, target_key, seq, prepend);
+        }
+    }
+
+    for sub_key in ["hosts", "dns", "sniffer", "profile", "tun"] {
+        if let Some(Value::Mapping(src_sub)) = merge_map.get(Value::String(sub_key.to_string())) {
+            let k = Value::String(sub_key.to_string());
+            if let Some(Value::Mapping(ref mut dst_sub)) = dst_map.get_mut(&k) {
+                merge_yaml_mapping(dst_sub, src_sub);
+            } else {
+                dst_map.insert(k, Value::Mapping(src_sub.clone()));
+            }
+        }
+    }
+}
+
+fn apply_global_override_after_dns(map: &mut Mapping, cfg: &AppConfig) {
+    let ov = &cfg.global_override;
+    if !ov.custom_hosts.is_empty() {
+        let hosts_key = Value::String("hosts".to_string());
+        let mut hosts_map = map
+            .get(&hosts_key)
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .unwrap_or_default();
+        for entry in &ov.custom_hosts {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let pair = trimmed.split_once('=').or_else(|| trimmed.split_once(':'));
+            if let Some((dom, ip)) = pair {
+                let d = dom.trim();
+                let v = ip.trim();
+                if !d.is_empty() && !v.is_empty() {
+                    hosts_map.insert(Value::String(d.to_string()), Value::String(v.to_string()));
+                }
+            }
+        }
+        if !hosts_map.is_empty() {
+            map.insert(hosts_key, Value::Mapping(hosts_map));
+        }
+    }
+
+    if ov.dns_override_enabled {
+        let dns_key = Value::String("dns".to_string());
+        let mut dns_map = map
+            .get(&dns_key)
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .unwrap_or_default();
+        dns_map.insert(Value::String("enable".to_string()), Value::Bool(true));
+        let mode = if ov.enhanced_mode.eq_ignore_ascii_case("redir-host") {
+            "redir-host"
+        } else {
+            "fake-ip"
+        };
+        dns_map.insert(
+            Value::String("enhanced-mode".to_string()),
+            Value::String(mode.to_string()),
+        );
+        if mode == "fake-ip" {
+            let range = ov.fake_ip_range.trim();
+            if !range.is_empty() {
+                dns_map.insert(
+                    Value::String("fake-ip-range".to_string()),
+                    Value::String(range.to_string()),
+                );
+            }
+        }
+        map.insert(dns_key, Value::Mapping(dns_map));
+    }
 }
 
 #[cfg(test)]
@@ -3865,5 +4018,65 @@ proxies:
                 assert!(res.is_ok(), "URL2 [{}] failed: {:?}", ua_label, res.err());
             }
         }
+    }
+
+    #[test]
+    fn test_global_override_and_merge_yaml() {
+        let base = r#"
+proxies:
+  - { name: P1, type: ss, server: 1.2.3.4, port: 443, cipher: aes-128-gcm, password: x }
+rules:
+  - "MATCH,DIRECT"
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+"#;
+        let merge = r#"
+prepend-rules:
+  - "DOMAIN-SUFFIX,custom-first.com,DIRECT"
+append-rules:
+  - "DOMAIN-SUFFIX,custom-last.com,REJECT"
+hosts:
+  "api.example.com": "9.9.9.9"
+"#;
+        let mut doc: Value = serde_yaml::from_str(base).unwrap();
+        apply_global_merge_doc(&mut doc, merge);
+        let rules: Vec<&str> = doc
+            .get("rules")
+            .unwrap()
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN-SUFFIX,custom-first.com,DIRECT",
+                "MATCH,DIRECT",
+                "DOMAIN-SUFFIX,custom-last.com,REJECT"
+            ]
+        );
+        assert_eq!(
+            doc.get("hosts").unwrap().get("api.example.com").and_then(|v| v.as_str()),
+            Some("9.9.9.9")
+        );
+
+        let mut cfg = AppConfig::default();
+        cfg.global_override.dns_override_enabled = true;
+        cfg.global_override.enhanced_mode = "redir-host".to_string();
+        cfg.global_override.custom_hosts = vec!["my.host.test=10.20.30.40".to_string()];
+        if let Value::Mapping(ref mut map) = doc {
+            apply_global_override_after_dns(map, &cfg);
+        }
+        assert_eq!(
+            doc.get("dns").unwrap().get("enhanced-mode").and_then(|v| v.as_str()),
+            Some("redir-host")
+        );
+        assert_eq!(
+            doc.get("hosts").unwrap().get("my.host.test").and_then(|v| v.as_str()),
+            Some("10.20.30.40")
+        );
     }
 }
